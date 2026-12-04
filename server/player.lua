@@ -1484,6 +1484,36 @@ local function validateMoneyAmount(value)
     return value
 end
 
+---Money of an offline character, changed with one atomic UPDATE on players.money instead of
+---rewriting the whole row from a copy read earlier: two operations in a row (daily paycheck
+---transfer then a loan installment, two incoming transfers...) can no longer overwrite each other.
+---@param citizenid string
+---@param moneyType string key of PlayerData.money (checked by the caller)
+---@param delta number
+---@param noMinus boolean refuse when the balance would go below 0
+---@return boolean
+local function changeOfflineMoney(citizenid, moneyType, delta, noMinus)
+    local path = '$.' .. moneyType
+    local query = 'UPDATE players SET money = JSON_SET(money, ?, JSON_VALUE(money, ?) + ?) WHERE citizenid = ?'
+    local params = { path, path, delta, citizenid }
+    if noMinus then
+        query = query .. ' AND JSON_VALUE(money, ?) + ? >= 0'
+        params[#params + 1] = path
+        params[#params + 1] = delta
+    end
+    return (MySQL.update.await(query, params) or 0) > 0
+end
+
+local function logOfflineMoney(event, color, citizenid, amount, moneyType, reason)
+    logger.log({
+        source = GetInvokingResource() or cache.resource,
+        webhook = config.logging.webhook['playermoney'],
+        event = event,
+        color = color,
+        message = ('**offline (citizenid: %s)** $%s (%s) %s, reason: %s'):format(citizenid, amount, moneyType, event == 'AddMoney' and 'added' or 'removed', reason),
+    })
+end
+
 ---@param identifier Source | string
 ---@param moneyType MoneyType
 ---@param amount number
@@ -1507,11 +1537,16 @@ function AddMoney(identifier, moneyType, amount, reason)
         amount = amount
     }) then return false end
 
+    if player.Offline then
+        if not changeOfflineMoney(player.PlayerData.citizenid, moneyType, amount, false) then return false end
+        player.PlayerData.money[moneyType] += amount
+        logOfflineMoney('AddMoney', 'lightgreen', player.PlayerData.citizenid, amount, moneyType, reason)
+        return true
+    end
+
     player.PlayerData.money[moneyType] += amount
 
-    if player.Offline then
-        SaveOffline(player.PlayerData)
-    else
+    do
         UpdatePlayerData(identifier)
 
         local tags = amount > 100000 and config.logging.role or nil
@@ -1554,23 +1589,31 @@ function RemoveMoney(identifier, moneyType, amount, reason)
 
     if not triggerEventHooks('removeMoney', {
         source = player.PlayerData.source,
+        citizenid = player.PlayerData.citizenid, -- also set for offline characters (source is nil)
         moneyType = moneyType,
-        amount = amount
+        amount = amount,
+        reason = reason,
+        resource = GetInvokingResource() or cache.resource,
     }) then return false end
 
+    local noMinus = false
     for _, mType in pairs(config.money.dontAllowMinus) do
-        if mType == moneyType then
-            if (player.PlayerData.money[moneyType] - amount) < 0 then
-                return false
-            end
-        end
+        if mType == moneyType then noMinus = true end
+    end
+    if noMinus and (player.PlayerData.money[moneyType] - amount) < 0 then
+        return false
+    end
+
+    if player.Offline then
+        if not changeOfflineMoney(player.PlayerData.citizenid, moneyType, -amount, noMinus) then return false end
+        player.PlayerData.money[moneyType] -= amount
+        logOfflineMoney('RemoveMoney', 'red', player.PlayerData.citizenid, amount, moneyType, reason)
+        return true
     end
 
     player.PlayerData.money[moneyType] -= amount
 
-    if player.Offline then
-        SaveOffline(player.PlayerData)
-    else
+    do
         UpdatePlayerData(identifier)
 
         local tags = amount > 100000 and config.logging.role or nil

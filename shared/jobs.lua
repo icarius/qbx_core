@@ -231,6 +231,27 @@ return {
             },
         },
     },
+    ['banker'] = {
+        label = 'Banque',
+        defaultDuty = true,
+        offDutyPay = false,
+        grades = {
+            [0] = {
+                name = 'Guichetier',
+                payment = 60
+            },
+            [1] = {
+                name = 'Conseiller',
+                payment = 90
+            },
+            [2] = {
+                name = 'Directeur',
+                isboss = true,
+                bankAuth = true,
+                payment = 130
+            },
+        },
+    },
     ['mechanic'] = {
         label = 'Mechanic',
         type = 'mechanic',
