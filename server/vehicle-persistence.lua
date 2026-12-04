@@ -22,60 +22,64 @@ if not enable then return end
 
 assert(lib.checkDependency('qbx_vehicles', '1.4.1', true))
 
-local propUpdateCooldowns = {}
-local positionUpdateCooldowns = {}
-
 local function getVehicleId(vehicle)
     if vehicle == 0 or not DoesEntityExist(vehicle) or GetEntityType(vehicle) ~= 2 then return end
     return Entity(vehicle).state.vehicleid or exports.qbx_vehicles:GetVehicleIdByPlate(GetVehicleNumberPlateText(vehicle))
 end
 
---- Resolves netId to a vehicle only if the requesting player is actually seated in it,
---- so a client can't drive persistence writes for a vehicle it doesn't occupy.
+-- The client sends its final report right after leaving the driver seat, so a seat check would
+-- drop the parked position and last state; requiring the sender to be close is enough.
+local maxReportDistance <const> = 10.0
+
 ---@param source number
 ---@param netId unknown
 ---@return number?
-local function getDrivenVehicle(source, netId)
-    if type(netId) ~= 'number' or netId % 1 ~= 0 then return end
+local function getNearbyVehicle(source, netId)
+    if math.type(netId) ~= 'integer' then return end
 
     local ped = GetPlayerPed(source)
     local vehicle = NetworkGetEntityFromNetworkId(netId)
-    if ped == 0 or vehicle == 0 or not DoesEntityExist(vehicle)
-        or GetEntityType(vehicle) ~= 2 or GetPedInVehicleSeat(vehicle, -1) ~= ped then return end
+    if ped == 0 or vehicle == 0 or not DoesEntityExist(vehicle) or GetEntityType(vehicle) ~= 2 then return end
+    if #(GetEntityCoords(ped) - GetEntityCoords(vehicle)) > maxReportDistance then return end
 
     return vehicle
 end
 
 ---@param value unknown
 ---@return boolean
-local function isValidPropsTable(value)
+local function isValidLevel(value)
+    return value == 'deleted' or (type(value) == 'number' and value == value and value >= 0 and value <= 1000)
+end
+
+---Damage tables (broken windows/doors, burst tyres) only hold small integer indexes and states.
+---@param value unknown
+---@return boolean
+local function isValidDamageTable(value)
     if value == 'deleted' then return true end
     if type(value) ~= 'table' then return false end
-
-    local encoded, result = pcall(json.encode, value)
-    return encoded and type(result) == 'string' and #result <= 4096
+    local count = 0
+    for k, v in pairs(value) do
+        count += 1
+        if count > 64 or math.type(k) ~= 'integer' or math.type(v) ~= 'integer' or k < 0 or k > 64 or v < 0 or v > 64 then
+            return false
+        end
+    end
+    return true
 end
 
 RegisterNetEvent('qbx_core:server:vehiclePropsChanged', function(netId, diff)
     local src = source
     if type(diff) ~= 'table' then return end
 
-    local currentTime = GetGameTimer()
-    if propUpdateCooldowns[src] and currentTime - propUpdateCooldowns[src] < 1000 then return end
-
-    local vehicle = getDrivenVehicle(src, netId)
+    local vehicle = getNearbyVehicle(src, netId)
     if not vehicle then return end
-    propUpdateCooldowns[src] = currentTime
 
-    if diff.fuelLevel and diff.fuelLevel ~= 'deleted'
-        and (type(diff.fuelLevel) ~= 'number' or diff.fuelLevel ~= diff.fuelLevel
-            or diff.fuelLevel < 0 or diff.fuelLevel > 100) then return end
-    if diff.oilLevel and diff.oilLevel ~= 'deleted'
-        and (type(diff.oilLevel) ~= 'number' or diff.oilLevel ~= diff.oilLevel
-            or diff.oilLevel < 0 or diff.oilLevel > 100) then return end
-    if diff.windows and not isValidPropsTable(diff.windows) then return end
-    if diff.doors and not isValidPropsTable(diff.doors) then return end
-    if diff.tyres and not isValidPropsTable(diff.tyres) then return end
+    for _, key in ipairs({ 'fuelLevel', 'oilLevel' }) do
+        if diff[key] ~= nil and not isValidLevel(diff[key]) then diff[key] = nil end
+    end
+    for _, key in ipairs({ 'windows', 'doors', 'tyres' }) do
+        if diff[key] ~= nil and not isValidDamageTable(diff[key]) then diff[key] = nil end
+    end
 
     local vehicleId = getVehicleId(vehicle)
     if not vehicleId then return end
@@ -172,11 +176,6 @@ AddEventHandler('entityRemoved', function(entity)
         local passenger = passengers[i]
         SetPedIntoVehicle(passenger.ped, veh, passenger.seat)
     end
-end)
-
-AddEventHandler('playerDropped', function()
-    propUpdateCooldowns[source] = nil
-    positionUpdateCooldowns[source] = nil
 end)
 
 if not full then return end
@@ -334,12 +333,8 @@ end)
 
 RegisterNetEvent('qbx_core:server:vehiclePositionChanged', function(netId)
     local src = source
-    local currentTime = GetGameTimer()
-    if positionUpdateCooldowns[src] and currentTime - positionUpdateCooldowns[src] < 5000 then return end
-
-    local vehicle = getDrivenVehicle(src, netId)
+    local vehicle = getNearbyVehicle(src, netId)
     if not vehicle then return end
-    positionUpdateCooldowns[src] = currentTime
 
     local vehicleId = getVehicleId(vehicle)
     if not vehicleId then return end
