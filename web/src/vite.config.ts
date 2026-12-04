@@ -6,6 +6,8 @@ export default defineConfig({
   base: './',
   plugins: [react()],
   build: {
+    // FiveM's Release channel ships CEF 103.
+    target: 'chrome103',
     outDir: 'build',
     emptyOutDir: true,
   },
