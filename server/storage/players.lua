@@ -150,9 +150,20 @@ end
 --- `.cid` field is a redundant copy player.lua already keeps in sync (see normalizeCids), so
 --- convertCharinfoRow below reads it from the real column instead of re-deriving it here too.
 local function ensureCharinfoColumns()
-    MySQL.query.await('DROP INDEX IF EXISTS `idx_players_account_number` ON `players`')
-    MySQL.query.await('DROP INDEX IF EXISTS `idx_players_phone` ON `players`')
-    MySQL.query.await('ALTER TABLE `players` DROP COLUMN IF EXISTS `account_number`, DROP COLUMN IF EXISTS `phone`')
+    -- Only the old GENERATED versions are dropped. Dropping unconditionally ran on every boot:
+    -- it rebuilt the whole table, and the re-added columns came back NULL for every character
+    -- already backfilled (the UPDATE below skips rows with first_name set), wiping phone and
+    -- account numbers on each restart.
+    local generated = MySQL.scalar.await([[
+        SELECT COUNT(*) FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'players'
+        AND COLUMN_NAME IN ('phone', 'account_number') AND EXTRA LIKE '%GENERATED%'
+    ]])
+    if generated and generated > 0 then
+        MySQL.query.await('DROP INDEX IF EXISTS `idx_players_account_number` ON `players`')
+        MySQL.query.await('DROP INDEX IF EXISTS `idx_players_phone` ON `players`')
+        MySQL.query.await('ALTER TABLE `players` DROP COLUMN IF EXISTS `account_number`, DROP COLUMN IF EXISTS `phone`')
+    end
 
     MySQL.query.await([[
         ALTER TABLE `players`

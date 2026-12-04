@@ -40,6 +40,35 @@ local function savePlayer(player)
     end
 end
 
+-- SetMetadata is called in bursts by other resources (stress, needs, status effects), and
+-- each call used to run a full 32-column UPDATE. Online players now get at most one save per
+-- window; logout and playerDropped still save immediately, so only a server crash can lose
+-- the last few seconds of metadata.
+local METADATA_SAVE_DELAY <const> = 5000
+local pendingMetadataSaves = {}
+
+---@param player Player
+local function queueMetadataSave(player)
+    if player.Offline then
+        SaveOffline(player.PlayerData)
+        return
+    end
+
+    local src = player.PlayerData.source
+    if pendingMetadataSaves[src] then return end
+    pendingMetadataSaves[src] = player.PlayerData.citizenid
+
+    SetTimeout(METADATA_SAVE_DELAY, function()
+        local citizenid = pendingMetadataSaves[src]
+        pendingMetadataSaves[src] = nil
+        -- Skip if the player left or switched character: both paths already saved.
+        local current = QBX.Players[src]
+        if current and current.PlayerData.citizenid == citizenid then
+            Save(src)
+        end
+    end)
+end
+
 ---@param methodName string
 ---@param existing unknown
 ---@return boolean
@@ -1364,7 +1393,7 @@ function SetMetadata(identifier, metadata, value, skipSave)
     end
 
     if not skipSave then
-        savePlayer(player)
+        queueMetadataSave(player)
     end
 end
 
