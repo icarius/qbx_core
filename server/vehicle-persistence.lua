@@ -355,7 +355,12 @@ lib.callback.register('qbx_core:server:getVehiclesToSpawn', function(source)
 end)
 
 -- Clients call the callback above with every version of qbx_vehicles
-assert(lib.checkDependency('qbx_vehicles', '1.5.0', true))
+-- checkDependency returns nothing when it prints its message, which made assert fail with 'value expected'
+local hasVehicles, dependencyError = lib.checkDependency('qbx_vehicles', '1.5.0')
+if not hasVehicles then
+    lib.print.error(('%s, vehicles are not respawned after a restart'):format(dependencyError))
+    return
+end
 
 AddEventHandler('onResourceStart', function(resourceName)
     if resourceName ~= 'qbx_vehicles' then return end
