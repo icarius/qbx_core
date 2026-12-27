@@ -238,8 +238,15 @@ local chooseCharacter -- forward declaration; playCharacterByCitizenId/deleteCha
 
 ---Mirrors the old 'Play' context option's onSelect.
 ---@param citizenid string
-local function playCharacterByCitizenId(citizenid)
+---Hides the selection panel: the NUI is drawn above the game, so a screen fade doesn't hide it,
+---and it stayed over the apartment choice and the appearance editor that follow.
+local function closeMultichar()
     SetNuiFocus(false, false)
+    SendNUIMessage({ action = 'closeMultichar' })
+end
+
+local function playCharacterByCitizenId(citizenid)
+    closeMultichar()
     DoScreenFadeOut(10)
     lib.callback.await('qbx_core:server:loadCharacter', false, citizenid)
     if GetResourceState('qbx_apartments'):find('start') then
@@ -309,6 +316,8 @@ local function submitNewCharacter(data)
         DoScreenFadeIn(150)
         return false, locale('error.character_create_failed')
     end
+
+    closeMultichar()
 
     if GetResourceState('qbx_spawn') == 'missing' then
         spawnDefault()

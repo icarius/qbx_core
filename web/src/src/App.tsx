@@ -21,6 +21,11 @@ function App() {
     setView({ type: 'list' })
   })
 
+  useNuiEvent('closeMultichar', () => {
+    setData(null)
+    setView({ type: 'list' })
+  })
+
   useEffect(() => {
     if (isEnvBrowser()) {
       import('./mock').then((m) => m.mockBoot())
@@ -77,9 +82,8 @@ function App() {
           locale={data.locale}
           onBack={backToList}
           onCreated={() => {
-            // The server-side flow now fades the screen out and spawns the player — nothing
-            // left for this panel to do. Left mounted (rather than unmounting) since the
-            // screen fade covers the transition; client/character.lua hides NUI focus itself.
+            // client/character.lua closes the panel (closeMultichar) once the server has
+            // created the character, then the apartment choice and appearance editor follow.
           }}
         />
       )}
