@@ -23,7 +23,9 @@
   --sans: 'Inter', 'Segoe UI', system-ui, Roboto, sans-serif;
   --mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
 
-  color-scheme: dark;
+  /* No color-scheme here: on the root it makes CEF paint an opaque dark page over the whole
+     game, and this page stays loaded (the game was black behind and after the panel). */
+  color-scheme: normal;
   font: 14px/1.45 var(--sans);
   color: var(--ink);
 }
@@ -32,6 +34,7 @@
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
   background: transparent;

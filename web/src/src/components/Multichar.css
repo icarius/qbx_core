@@ -1,4 +1,5 @@
 .multichar-panel {
+  color-scheme: dark; /* dark form controls (date picker, select), inside the panel only */
   position: fixed;
   top: 8vh;
   right: 4vw;
