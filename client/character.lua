@@ -406,7 +406,9 @@ function chooseCharacter()
 
     local cards = {}
     for i = 1, amount do
-        cards[i] = characters[i] and toCharacterCard(characters[i]) or nil
+        -- false, not nil: a nil leaves a hole that JSON drops, so empty slots (all of them for a
+        -- new player) never reached the UI and there was nothing to click to create a character.
+        cards[i] = characters[i] and toCharacterCard(characters[i]) or false
     end
 
     SendNUIMessage({

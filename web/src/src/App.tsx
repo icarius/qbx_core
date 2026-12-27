@@ -14,7 +14,10 @@ function App() {
   const [view, setView] = useState<View>({ type: 'list' })
 
   useNuiEvent<OpenMulticharData>('openMultichar', (payload) => {
-    setData(payload)
+    // One entry per slot, whatever the game sent (an empty Lua table arrives as {}, not []).
+    const sent = (payload.characters ?? []) as (OpenMulticharData['characters'][number] | false)[]
+    const characters = Array.from({ length: payload.config.amount }, (_, i) => sent[i] || null)
+    setData({ ...payload, characters })
     setView({ type: 'list' })
   })
 
