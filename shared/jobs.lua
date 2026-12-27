@@ -282,6 +282,38 @@ return {
             },
         },
     },
+    -- Stance Andreas: the custom and repair garage of garage_custom (modifications and repairs
+    -- from grade 2, see its config). Pay as the mechanic job; qbx_paycheck caps it per grade.
+    ['stance_andreas'] = {
+        label = 'Stance Andreas',
+        type = 'mechanic',
+        defaultDuty = true,
+        offDutyPay = false,
+        grades = {
+            [0] = {
+                name = 'Apprenti',
+                payment = 50
+            },
+            [1] = {
+                name = 'Aide-mécanicien',
+                payment = 75
+            },
+            [2] = {
+                name = 'Mécanicien',
+                payment = 100
+            },
+            [3] = {
+                name = 'Chef d\'atelier',
+                payment = 125
+            },
+            [4] = {
+                name = 'Patron',
+                isboss = true,
+                bankAuth = true,
+                payment = 150
+            },
+        },
+    },
     ['judge'] = {
         label = 'Honorary',
         defaultDuty = true,
