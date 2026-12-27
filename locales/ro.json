@@ -19,7 +19,8 @@
         "no_match_character_registration": "Doar literele sunt permise, fără spații libere și cuvintele încep cu majusculă. Poți adăuga spații între cuvinte.",
         "already_in_queue": "Ești deja în coadă.",
         "no_subqueue": "Nu ai permisiune pentru sub-queue.",
-        "character_delete_failed": "Ștergerea caracterului a eșuat. Te rugăm să încerci din nou."
+        "character_delete_failed": "Ștergerea caracterului a eșuat. Te rugăm să încerci din nou.",
+        "character_create_failed": "Crearea caracterului a eșuat. Te rugăm să încerci din nou."
     },
     "success": {
         "server_opened": "Serverul este deschis",
@@ -37,7 +38,7 @@
         "checking_ban": "Salutari %s. Verificam daca ai primit ban la noi :)",
         "join_server": "Bun venit %s pe %s.",
         "checking_whitelisted": "Salutari %s. Iti facem o verificare scurta.",
-        "exploit_banned": "Ai fost banat pentru cheating. Informatii suplimentare pe serverul nostru de Discord: ",
+        "exploit_banned": "Ai fost banat pentru cheating. Informatii suplimentare pe serverul nostru de Discord: %s",
         "exploit_dropped": "Ai primit KICK pentru ca ai incercat un exploit!",
         "multichar_title": "Selectarea Caracterului",
         "multichar_new_character": "Caracter Nou #%s",

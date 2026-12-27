@@ -12,16 +12,27 @@ local function createUsersTable()
             `discord` varchar(30) DEFAULT NULL,
             PRIMARY KEY (`userId`)
         ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    ]])
+    ]], function()
+        -- fetchUserByIdentifier resolves a connecting player against these columns.
+        -- Without indexes that is a full scan of `users`, which grows for every player
+        -- that ever joined and turns the connect deferral into a 1s+ stall. Created
+        -- idempotently so existing databases pick them up on resource start.
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license` ON `users` (`license`)')
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license2` ON `users` (`license2`)')
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_fivem` ON `users` (`fivem`)')
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_discord` ON `users` (`discord`)')
+    end)
+end
 
-    -- fetchUserByIdentifier resolves a connecting player against these columns.
-    -- Without indexes that is a full scan of `users`, which grows for every player
-    -- that ever joined and turns the connect deferral into a 1s+ stall. Created
-    -- idempotently so existing databases pick them up on resource start.
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license` ON `users` (`license`)')
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license2` ON `users` (`license2`)')
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_fivem` ON `users` (`fivem`)')
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_discord` ON `users` (`discord`)')
+---qbx_core.sql of 1.18.1 to 1.21.0 limited the name to 50 characters. Players with a longer one could not be saved
+local function widenPlayerNames()
+    local length = MySQL.scalar.await([[
+        SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'players' AND COLUMN_NAME = 'name'
+    ]])
+    if not length or length >= 255 then return end
+
+    MySQL.query('ALTER TABLE `players` MODIFY COLUMN `name` varchar(255) NOT NULL COLLATE utf8mb4_unicode_ci')
 end
 
 --- `money` is stored as a JSON blob (`{"cash":500,"bank":5000,"crypto":0}`) even though every
@@ -282,7 +293,7 @@ local function insertBan(request)
         }
     end
 
-    MySQL.insert.await('INSERT INTO bans (name, license, discord, ip, reason, expire, bannedby) VALUES (?, ?, ?, ?, ?, ?, ?)', {
+    MySQL.insert.await('INSERT INTO bans (name, license, discord, ip, reason, expire, bannedby) VALUES (LEFT(?, 50), ?, ?, ?, ?, ?, ?)', {
         request.name,
         request.license,
         request.discordId,
@@ -413,8 +424,8 @@ local function upsertPlayerEntity(request)
         phone = charinfo.phone,
         account_number = charinfo.account,
         card_number = charinfo.card,
-        job = json.encode(request.playerEntity.job),
-        gang = json.encode(request.playerEntity.gang),
+        job = json.encode(request.playerEntity.job?.unregistered or request.playerEntity.job),
+        gang = json.encode(request.playerEntity.gang?.unregistered or request.playerEntity.gang),
         -- Legacy JSON blob, kept alongside the typed columns below during the migration
         -- window (see ensurePositionColumns) — cheap to keep writing, and covers anything
         -- outside this file still reading `players.position` directly via raw SQL.
@@ -448,8 +459,10 @@ local function upsertPlayerEntity(request)
     -- change between them, so their normalized tables are only rewritten when they differ.
     local citizenid = params.citizenid
     local last = lastSavedRelations[citizenid] or {}
-    local job = request.playerEntity.job
-    local gang = request.playerEntity.gang
+    -- A job or gang that isn't registered yet keeps its stored primary row: the player only has
+    -- the default meanwhile (see `unregistered` in server/player.lua).
+    local job = not request.playerEntity.job?.unregistered and request.playerEntity.job or nil
+    local gang = not request.playerEntity.gang?.unregistered and request.playerEntity.gang or nil
     local jobKey = job and ('%s:%s'):format(job.name, job.grade.level)
     local gangKey = gang and ('%s:%s'):format(gang.name, gang.grade.level)
 
@@ -498,10 +511,12 @@ end
 ---@param legacyMoney string legacy `money` JSON column, always present
 ---@return table<string, number>
 local function convertMoneyRow(accountsMoney, legacyMoney)
-    if accountsMoney then
-        return json.decode(accountsMoney)
-    end
-    return json.decode(legacyMoney)
+    -- The JSON column is written by every save, and offline changes only ever touched it:
+    -- it is the reference. character_accounts mirrors it for queries and is rewritten from it
+    -- by the next save of the character.
+    local money = legacyMoney and json.decode(legacyMoney)
+    if type(money) == 'table' then return money end
+    return accountsMoney and json.decode(accountsMoney) or {}
 end
 
 ---Prefers the typed first_name/last_name/birthdate/nationality/gender/backstory/phone/
@@ -646,8 +661,11 @@ local function fetchPlayerEntity(citizenId)
             position, pos_x, pos_y, pos_z, pos_heading, metadata, UNIX_TIMESTAMP(last_logged_out) AS lastLoggedOutUnix
         FROM players WHERE citizenid = ?
     ]], { citizenId })
-    local charinfo = player and convertCharinfoRow(player)
-    return player and {
+    -- The database ignores case and trailing spaces, but online players are looked up by the exact ID
+    if not player or player.citizenid ~= tostring(citizenId) then return end
+
+    local charinfo = convertCharinfoRow(player)
+    return {
         userId = player.userId,
         citizenid = player.citizenid,
         license = player.license,
@@ -660,7 +678,7 @@ local function fetchPlayerEntity(citizenId)
         position = convertPositionRow(player),
         metadata = json.decode(player.metadata),
         lastLoggedOut = player.lastLoggedOutUnix
-    } or nil
+    }
 end
 
 local charinfoColumns = {
@@ -676,7 +694,7 @@ local charinfoColumns = {
 
 ---@param filters table<string, any>
 local function handleSearchFilters(filters)
-    if not (filters) then return '', {} end
+    if not filters or not next(filters) then return '', {} end
     local holders = {}
     local clauses = {}
     if filters.license then
@@ -769,6 +787,8 @@ end
 ---@param citizenId string
 ---@return boolean success if operation is successful.
 local function deletePlayer(citizenId)
+    if type(citizenId) ~= 'string' then return false end
+
     local query = 'DELETE FROM %s WHERE %s = ?'
     local queries = {}
 
@@ -847,24 +867,28 @@ end
 ---@param citizenid string
 ---@return table<string, integer> jobs
 ---@return table<string, integer> gangs
+---@return table<GroupType, table<string, integer>> unregistered jobs and gangs that are not registered with this grade
 local function fetchPlayerGroups(citizenid)
     local groups = MySQL.query.await('SELECT `group`, type, grade FROM player_groups WHERE citizenid = ?', {citizenid})
-    local jobs = {}
-    local gangs = {}
+    local valid = { [GroupType.JOB] = {}, [GroupType.GANG] = {} }
+    local unregistered = { [GroupType.JOB] = {}, [GroupType.GANG] = {} }
     for i = 1, #groups do
         local group = groups[i]
+        local target = unregistered
         local validGroup = (group.type == GroupType.JOB and GetJob or GetGang)(group.group)
         if not validGroup then
             lib.print.warn(('Invalid group %s found in player_groups table, Does it exist in shared/%ss.lua?'):format(group.group, group.type))
         elseif not validGroup.grades?[group.grade] then
             lib.print.warn(('Invalid grade %s found in player_groups table for %s %s, Does it exist in shared/%ss.lua?'):format(group.grade, group.type, group.group, group.type))
-        elseif group.type == GroupType.JOB then
-            jobs[group.group] = group.grade
-        elseif group.type == GroupType.GANG then
-            gangs[group.group] = group.grade
+        else
+            target = valid
+        end
+
+        if target[group.type] then
+            target[group.type][group.group] = group.grade
         end
     end
-    return jobs, gangs
+    return valid[GroupType.JOB], valid[GroupType.GANG], unregistered
 end
 
 ---@param group string
@@ -947,6 +971,16 @@ local function cleanPlayerGroups()
     lib.print.info('Removed invalid groups from player_groups table')
 end
 
+---Other resources can register their jobs and gangs long after this one, so wait until nothing has started for 5 minutes.
+local function waitForServerStart()
+    local lastResourceStart = GetGameTimer()
+    AddEventHandler('onResourceStart', function()
+        lastResourceStart = GetGameTimer()
+    end)
+
+    repeat Wait(60000) until GetGameTimer() - lastResourceStart >= 300000
+end
+
 RegisterCommand('cleanplayergroups', function(source)
     if source ~= 0 then return warn('This command can only be executed using the server console.') end
     cleanPlayerGroups()
@@ -960,12 +994,14 @@ CreateThread(function()
         end
     end
     if GetConvar('qbx:cleanPlayerGroups', 'false') == 'true' then
+        waitForServerStart()
         cleanPlayerGroups()
     end
 end)
 
 return {
     createUsersTable = createUsersTable,
+    widenPlayerNames = widenPlayerNames,
     ensureGeneratedColumns = ensureGeneratedColumns,
     ensurePositionColumns = ensurePositionColumns,
     ensureAccountsTable = ensureAccountsTable,

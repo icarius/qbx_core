@@ -35,17 +35,18 @@ AddEventHandler('playerJoining', function()
 end)
 
 ---@param reason string
-AddEventHandler('playerDropped', function(reason)
+---@param clientDropReason integer
+AddEventHandler('playerDropped', function(reason, _, clientDropReason)
     local src = source --[[@as string]]
+    QBX.Player_Buckets[src] = nil
     local license = GetPlayerIdentifierByType(src, 'license2') or GetPlayerIdentifierByType(src, 'license')
     if license then
         usedLicenses[license] = nil
-        if queue then
+        if queue and clientDropReason ~= 1 then -- 1 = dropped by a script, e.g. kicked or banned
             queue.markPlayerLeft(license)
         end
     end
     if not QBX.Players[src] then return end
-    GlobalState.PlayerCount = GetNumPlayerIndices()
     local player = QBX.Players[src]
     player.PlayerData.lastLoggedOut = os.time()
     logger.log({
@@ -57,9 +58,7 @@ AddEventHandler('playerDropped', function(reason)
     })
     TriggerEvent('QBCore:Server:PlayerDropped', player)
     player.Functions.Save()
-    QBX.Player_Buckets[src] = nil
     QBX.UnregisterPlayer(src)
-    QBX.Players[src] = nil
 end)
 
 ---@param source Source|string
@@ -204,8 +203,11 @@ AddEventHandler('onResourceStart', function(resource)
 
     MySQL.query([[
         ALTER TABLE `players`
-        ADD COLUMN IF NOT EXISTS `userId` INT UNSIGNED DEFAULT NULL AFTER `id`;
+        ADD COLUMN IF NOT EXISTS `userId` INT UNSIGNED DEFAULT NULL AFTER `id`,
+        ADD COLUMN IF NOT EXISTS `last_logged_out` timestamp NULL DEFAULT NULL AFTER `last_updated`;
     ]])
+
+    storage.widenPlayerNames()
 end)
 
 -- New method for checking if logged in across all scripts (optional)

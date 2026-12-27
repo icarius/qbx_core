@@ -18,7 +18,8 @@ local function forEachPlayerStaggered(handler)
     for i = 1, #sources do
         local player = QBX.Players[sources[i]]
         if player then
-            handler(sources[i], player)
+            local success, err = pcall(handler, sources[i], player)
+            if not success then lib.print.error(err) end
         end
         if i % PLAYERS_PER_BATCH == 0 then
             Wait(0)
@@ -27,10 +28,10 @@ local function forEachPlayerStaggered(handler)
 end
 
 local function removeHungerAndThirst(src, player)
-    local playerState = Player(src).state
-    if not playerState.isLoggedIn then return end
-    local newHunger = playerState.hunger - config.player.hungerRate
-    local newThirst = playerState.thirst - config.player.thirstRate
+    if not Player(src).state.isLoggedIn then return end
+    local metadata = player.PlayerData.metadata
+    local newHunger = (metadata.hunger or 100) - config.player.hungerRate
+    local newThirst = (metadata.thirst or 100) - config.player.thirstRate
 
     -- skipSave on both: each SetMetadata call would otherwise trigger its own full
     -- PlayerData broadcast and DB save, so two calls per tick meant 2 broadcasts + 2 saves

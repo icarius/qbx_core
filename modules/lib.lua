@@ -268,6 +268,7 @@ if isServer then
     ---@field bucket? integer routing bucket to move spawned entity to.
 
     local spawnTimeoutMs <const> = 10000 -- same bound as the qb bridge SpawnVehicle (#749)
+    local warpRetryMs <const> = 500
 
     ---Waits up to `spawnTimeoutMs` for `cb` to be truthy. On timeout, deletes `entity` (which the caller created) if it exists, then errors.
     ---@param entity integer
@@ -278,6 +279,34 @@ if isServer then
         if ok then return end
         if DoesEntityExist(entity) then DeleteEntity(entity) end
         error(err, 0)
+    end
+
+    ---Asks the owner of `veh` to apply `props` and waits until the server sees the new plate.
+    ---@param veh integer
+    ---@param netId integer
+    ---@param props table
+    ---@return boolean success
+    local function setSpawnedVehicleProps(veh, netId, props)
+        local owner = NetworkGetEntityOwner(veh)
+        if owner ~= -1 then
+            TriggerClientEvent('qbx_core:client:setVehicleProperties', owner, netId, props)
+        end
+
+        return (pcall(function()
+            local plateMatched = false
+            lib.waitFor(function()
+                if qbx.string.trim(GetVehicleNumberPlateText(veh)) == qbx.string.trim(props.plate) then
+                    local currentOwner = NetworkGetEntityOwner(veh)
+                    assert(currentOwner == owner, ('Owner changed during vehicle init. expected=%s, actual=%s'):format(owner, currentOwner))
+                    --- check that the plate matches twice, 100ms apart as a bug has been observed in which server side matches but plate is not observed by clients to match
+                    if plateMatched then
+                        return true
+                    end
+                    plateMatched = true
+                    Wait(100)
+                end
+            end, 'Failed to set vehicle properties within 1 second', 1000)
+        end))
     end
 
     ---Creates a vehicle on the server-side and returns its `netId`.
@@ -345,12 +374,19 @@ if isServer then
                 SetPedIntoVehicle(ped, veh, -1)
             end
 
+            local nextWarp = GetGameTimer() + warpRetryMs
             if not pcall(function()
                 lib.waitFor(function()
                     local owner = NetworkGetEntityOwner(veh)
                     if ped then
                         --- the owner should be transferred to the driver
                         if owner == NetworkGetEntityOwner(ped) then return true end
+
+                        --- the warp does nothing if the player's client has not created the vehicle yet
+                        if GetGameTimer() >= nextWarp and GetPedInVehicleSeat(veh, -1) == 0 then
+                            nextWarp = GetGameTimer() + warpRetryMs
+                            SetPedIntoVehicle(ped, veh, -1)
+                        end
                     else
                         if owner ~= -1 then return true end
                     end
@@ -366,30 +402,20 @@ if isServer then
             end
 
             local state = Entity(veh).state
-            local owner = NetworkGetEntityOwner(veh)
             state:set('initVehicle', true, true)
             netId = NetworkGetNetworkIdFromEntity(veh)
             if props and type(props) == 'table' and props.plate then
-                TriggerClientEvent('qbx_core:client:setVehicleProperties', owner, netId, props)
-                local success = pcall(function()
-                    local plateMatched = false
-                    lib.waitFor(function()
-                        if qbx.string.trim(GetVehicleNumberPlateText(veh)) == qbx.string.trim(props.plate) then
-                            local currentOwner = NetworkGetEntityOwner(veh)
-                            assert(currentOwner == owner, ('Owner changed during vehicle init. expected=%s, actual=%s'):format(owner, currentOwner))
-                            --- check that the plate matches twice, 100ms apart as a bug has been observed in which server side matches but plate is not observed by clients to match
-                            if plateMatched then
-                                return true
-                            end
-                            plateMatched = true
-                            Wait(100)
-                        end
-                    end, 'Failed to set vehicle properties within 1 second', 1000)
-                end)
+                --- on a busy server the props often arrive late, so ask again before replacing the first vehicle
+                local requests = attempts == 0 and 3 or 1
+                local success = false
+                while not success and requests > 0 and DoesEntityExist(veh) do
+                    requests -= 1
+                    success = setSpawnedVehicleProps(veh, netId, props)
+                end
                 if success then
                     break
                 else
-                    DeleteEntity(veh)
+                    if DoesEntityExist(veh) then DeleteEntity(veh) end
                     attempts += 1
                 end
             else
@@ -405,7 +431,7 @@ if isServer then
 
         --- prevent server from deleting a vehicle without an owner
         SetEntityOrphanMode(veh, 2)
-        exports.qbx_core:EnablePersistence(veh)
+        exports.qbx_core:EnablePersistence(veh, type(props) == 'table' and props.plate or nil)
         return netId, veh
     end
 else
@@ -632,14 +658,20 @@ else
     ---Attempts to load an audio bank and returns whether it was successful.
     ---Remember to use `ReleaseScriptAudioBank` since you can only load up to 10 banks.
     ---@param audioBank string
-    ---@param timeout number?
+    ---@param timeout number? in milliseconds, defaults to 8000
     ---@return boolean
     function qbx.loadAudioBank(audioBank, timeout)
-        return lib.waitFor(function()
+        local success, err = pcall(lib.waitFor, function()
             if RequestScriptAudioBank(audioBank, false) then
                 return true
             end
-        end, ('timed out while requesting audio bank! (%s)'):format(audioBank), timeout or 500) or false
+        end, ('timed out while requesting audio bank! (%s)'):format(audioBank), timeout or 8000)
+
+        if not success then
+            lib.print.warn(err)
+        end
+
+        return success
     end
 
     ---@class LibPlayAudioParams

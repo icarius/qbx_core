@@ -4,6 +4,7 @@ local defaultSpawn = require 'config.shared'.defaultSpawn
 if config.characters.useExternalCharacters then return end
 
 local previewCam
+local selectionCount = 0
 local randomLocation = config.characters.locations[math.random(1, #config.characters.locations)]
 
 local randomPeds = {
@@ -289,7 +290,7 @@ local function submitNewCharacter(data)
 
     SetNuiFocus(false, false)
     DoScreenFadeOut(150)
-
+    local selection = selectionCount
     local newData = lib.callback.await('qbx_core:server:createCharacter', false, {
         firstname = capString(data.firstname),
         lastname = capString(data.lastname),
@@ -299,12 +300,14 @@ local function submitNewCharacter(data)
         cid = data.cid
     })
 
+    if selection ~= selectionCount then return true end -- a logout opened the selection again
+
     if not newData then
         -- Server refused (e.g. character limit reached between opening the form and
-        -- submitting it) — restore input so the player isn't stuck on a black screen.
+        -- submitting it): give the form back instead of leaving the player on a black screen.
         SetNuiFocus(true, true)
         DoScreenFadeIn(150)
-        return false, locale('error.no_match_character_registration')
+        return false, locale('error.character_create_failed')
     end
 
     if GetResourceState('qbx_spawn') == 'missing' then
@@ -368,6 +371,8 @@ local function toCharacterCard(character)
 end
 
 function chooseCharacter()
+    selectionCount += 1
+
     ---@type PlayerEntity[], integer
     local characters, amount = lib.callback.await('qbx_core:server:getCharacters')
     local firstCharacterCitizenId = characters[1] and characters[1].citizenid
@@ -467,6 +472,7 @@ end)
 
 RegisterNetEvent('qbx_core:client:playerLoggedOut', function()
     if GetInvokingResource() then return end -- Make sure this can only be triggered from the server
+    destroyPreviewCam()
     chooseCharacter()
 end)
 

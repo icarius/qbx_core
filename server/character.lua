@@ -31,16 +31,8 @@ end
 ---@param source Source
 local function giveStarterItems(source)
     if GetResourceState('ox_inventory') == 'missing' then return end
-    -- Bounded: ox_inventory creates the inventory almost immediately after load, but an
-    -- unbounded poll here would hang this thread forever if that never happens (resource
-    -- restart mid-load, ox_inventory error, etc.) instead of just skipping starter items.
-    local attempts = 0
     while not exports.ox_inventory:GetInventory(source) do
-        attempts += 1
-        if attempts > 50 then
-            lib.print.warn(('gave up waiting for ox_inventory to create an inventory for source %s'):format(source))
-            return
-        end
+        if not QBX.Players[source] then return end
         Wait(100)
     end
     for i = 1, #starterItems do
@@ -62,15 +54,19 @@ lib.callback.register('qbx_core:server:getCharacters', function(source)
     return storage.fetchAllPlayerEntities(license2, license), getAllowedAmountOfCharacters(license2, license)
 end)
 
-lib.callback.register('qbx_core:server:getPreviewPedData', function(source, citizenId)
-    if type(citizenId) ~= 'string' or #citizenId > 50 then return end
+---@param source Source
+---@param citizenId string
+---@return boolean
+local function isCharacterOwner(source, citizenId)
+    local owner = storage.fetchPlayerEntity(citizenId)?.license
+    if not owner then return false end
 
-    -- Restrict preview ped data to characters owned by the requesting license, otherwise any
-    -- connected client could read another account's skin/model by guessing a citizenid.
-    local license2 = GetPlayerIdentifierByType(source, 'license2')
-    local license = GetPlayerIdentifierByType(source, 'license')
-    local character = storage.fetchPlayerEntity(citizenId)
-    if not character or (character.license ~= license2 and character.license ~= license) then return end
+    return owner == GetPlayerIdentifierByType(source --[[@as string]], 'license2')
+        or owner == GetPlayerIdentifierByType(source --[[@as string]], 'license')
+end
+
+lib.callback.register('qbx_core:server:getPreviewPedData', function(source, citizenId)
+    if type(citizenId) ~= 'string' or not isCharacterOwner(source, citizenId) then return end
 
     local ped = storage.fetchPlayerSkin(citizenId)
     if not ped then return end
@@ -81,6 +77,8 @@ end)
 ---@param source Source
 ---@param citizenId string
 local function loadCharacter(source, citizenId)
+    if type(citizenId) ~= 'string' then return end
+
     local success = Login(source, citizenId)
     if not success then return end
 
@@ -169,7 +167,9 @@ local function createCharacter(source, data)
     local success = Login(source, nil, newData)
     if not success then return end
 
-    giveStarterItems(source)
+    local itemsGiven, err = pcall(giveStarterItems, source)
+    if not itemsGiven then lib.print.error(('could not give starter items to %s: %s'):format(GetPlayerName(source), err)) end
+    if not QBX.Players[source] then return end
 
     lib.print.info(('%s has created a character'):format(GetPlayerName(source)))
     return newData

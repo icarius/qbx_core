@@ -25,10 +25,71 @@ local numericMetadata = {
     stress = { min = 0, max = 100 },
 }
 
+---Offline characters that are being loaded or changed. Others have to wait, calls under one lock share the same copy.
+---@type table<string, { since: integer, thread: thread, player: Player? }>
+local characterLocks = {}
+
+---@param citizenid string
+---@return Player?
+local function getLoadedOrOfflinePlayer(citizenid)
+    local player = GetPlayerByCitizenId(citizenid)
+    if player then return player end
+
+    local lock = characterLocks[citizenid]
+    if lock?.player then return lock.player end
+
+    player = GetOfflinePlayer(citizenid)
+    -- a login that takes longer than its lock can finish meanwhile
+    local onlinePlayer = GetPlayerByCitizenId(citizenid)
+    if onlinePlayer then return onlinePlayer end
+    if not lock then return player end
+
+    lock.player = lock.player or player
+    return lock.player
+end
+
 ---@param identifier Source | string
 ---@return Player?
 local function resolvePlayer(identifier)
-    return type(identifier) == 'string' and (GetPlayerByCitizenId(identifier) or GetOfflinePlayer(identifier)) or GetPlayer(identifier)
+    return type(identifier) == 'string' and getLoadedOrOfflinePlayer(identifier) or GetPlayer(identifier)
+end
+
+---Stored memberships whose job, gang or grade is not registered, for as long as the player exists.
+---@type table<PlayerData, table<GroupType, table<string, integer>>>
+local unregisteredMemberships = setmetatable({}, { __mode = 'k' })
+
+---@param player Player
+---@param groupType GroupType
+---@return table<string, integer>
+local function getUnregisteredMemberships(player, groupType)
+    return unregisteredMemberships[player.PlayerData]?[groupType] or {}
+end
+
+---@param group PlayerJob | PlayerGang
+---@return string name also of a main job or gang that can't be used at the moment
+local function getMainGroupName(group)
+    return (group.unregistered or group).name
+end
+
+---@param storedGroup? PlayerJob | PlayerGang
+---@return integer
+local function getStoredGrade(storedGroup)
+    local grade = storedGroup?.grade
+    return type(grade) == 'table' and tonumber(grade.level) or 0
+end
+
+local defaultGroups = { job = 'unemployed', gang = 'none' }
+
+---A resource can set another job or gang by editing a copy that still contains the unregistered one.
+---@param playerData PlayerEntity
+local function dropReplacedGroups(playerData)
+    for key, defaultGroup in pairs(defaultGroups) do
+        local group = playerData[key]
+        local unregistered = type(group) == 'table' and group.unregistered
+        if unregistered and group.name ~= defaultGroup and (group.name ~= unregistered.name or getStoredGrade(group) ~= 0) then
+            group.unregistered = nil
+        end
+    end
 end
 
 ---@param player Player
@@ -102,10 +163,27 @@ local function groupNotFound(code, name)
     }
 end
 
----@param citizenid string
----@return Player?
-local function getLoadedOrOfflinePlayer(citizenid)
-    return GetPlayerByCitizenId(citizenid) or GetOfflinePlayer(citizenid)
+---@param memberships table<string, integer>
+---@param limit integer
+---@param groupName string
+---@param replacedGroup? string membership that ends before the new one is added
+---@return boolean
+local function isLimitReached(memberships, limit, groupName, replacedGroup)
+    if groupName ~= replacedGroup and memberships[groupName] then return false end
+
+    local count = qbx.table.size(memberships)
+    return (replacedGroup and memberships[replacedGroup] and count - 1 or count) >= limit
+end
+
+---@param code 'max_jobs' | 'max_gangs'
+---@param groups 'jobs' | 'gangs'
+---@return false
+---@return ErrorResult
+local function limitReached(code, groups)
+    return false, {
+        code = code,
+        message = ('player already has maximum amount of %s allowed'):format(groups)
+    }
 end
 
 ---@param name string
@@ -128,11 +206,144 @@ local function dropForExploit(source, message)
     })
 end
 
+---@class PendingSave
+---@field playerData PlayerEntity
+---@field position vector4
+---@field sentAt? integer
+---@field done? true
+
+---The newest save of each citizen id that has not reached the database yet.
+---@type table<string, PendingSave>
+local pendingSaves = {}
+
+---The database may never answer, so a save that was sent holds others up for 10 seconds at most.
+---@param save? PendingSave
+---@return boolean
+local function isPending(save)
+    return save ~= nil and not save.done and (not save.sentAt or GetGameTimer() - save.sentAt < 10000)
+end
+
+---Waits for the previous save of the character, so an older one can't arrive last. A save that still waits is reused.
+---@param playerData PlayerEntity
+---@param position vector4
+---@param startThread fun(fn: function)
+local function saveInBackground(playerData, position, startThread)
+    local citizenid = playerData.citizenid
+    local previous = pendingSaves[citizenid]
+    if previous and not previous.sentAt and previous.playerData == playerData then
+        previous.position = position
+        return
+    end
+
+    local save = { playerData = playerData, position = position }
+    pendingSaves[citizenid] = save
+
+    startThread(function()
+        while isPending(previous) do Wait(10) end
+
+        save.sentAt = GetGameTimer()
+        local success, err = pcall(storage.upsertPlayerEntity, {
+            playerEntity = playerData,
+            position = save.position,
+        })
+        save.done = true
+        if pendingSaves[citizenid] == save then pendingSaves[citizenid] = nil end
+        if not success then lib.print.error(('could not save player %s: %s'):format(citizenid, err)) end
+    end)
+end
+
+---Starts at once and does not wait, because resources also save characters while they stop.
+---@param playerData? PlayerEntity
+---@return boolean started
+local function saveOfflineInBackground(playerData)
+    if not playerData?.citizenid then
+        lib.print.error('SaveOffline - PLAYERDATA IS EMPTY!')
+        return false
+    end
+
+    dropReplacedGroups(playerData)
+    saveInBackground(playerData, playerData.position, Citizen.CreateThreadNow)
+    return true
+end
+
+---@param citizenid string
+local function waitForPendingSaves(citizenid)
+    while isPending(pendingSaves[citizenid]) do Wait(10) end
+end
+
+---@param citizenid string
+---@return PlayerEntity?
+local function fetchSavedPlayer(citizenid)
+    waitForPendingSaves(citizenid)
+    return storage.fetchPlayerEntity(citizenid)
+end
+
+---A loaded character or a save that is still pending would insert the character again.
+---@param citizenid string
+---@return boolean success
+local function deleteSavedPlayer(citizenid)
+    if GetPlayerByCitizenId(citizenid) then return false end
+
+    waitForPendingSaves(citizenid)
+    return storage.deletePlayer(citizenid)
+end
+
+---Runs `fn` under a lock of the offline character. Others take it over after 10 seconds, so it can't block forever.
+---@param citizenid string
+---@param fn function
+---@return ...
+local function withCharacterLock(citizenid, fn, ...)
+    local thread = coroutine.running()
+    if characterLocks[citizenid]?.thread == thread then return fn(...) end
+
+    -- A save the database never answers would use up the time of the lock
+    waitForPendingSaves(citizenid)
+    while characterLocks[citizenid] and GetGameTimer() - characterLocks[citizenid].since < 10000 do Wait(10) end
+
+    local lock = { since = GetGameTimer(), thread = thread }
+    characterLocks[citizenid] = lock
+    local result = table.pack(pcall(fn, ...))
+    if characterLocks[citizenid] == lock then characterLocks[citizenid] = nil end
+
+    if not result[1] then error(result[2], 0) end
+    return table.unpack(result, 2, result.n)
+end
+
+---Makes changes to the same offline character wait for each other. Online players are changed at once.
+---@param fn function
+---@return function
+local function lockIfOffline(fn)
+    return function(identifier, ...)
+        if type(identifier) ~= 'string' or GetPlayerByCitizenId(identifier) then return fn(identifier, ...) end
+        return withCharacterLock(identifier, fn, identifier, ...)
+    end
+end
+
 ---Sources with a login in progress. Login yields on database calls before the
 ---player is added to QBX.Players, so without this two concurrent requests could
 ---both pass the "already logged in" check and create two Player objects.
 ---@type table<Source, true>
 local loginsInProgress = {}
+
+---@type table<Source, true>
+local logoutsInProgress = {}
+
+---@param source Source
+---@param citizenid string
+---@param userId integer
+---@param license? string
+---@param license2? string
+---@return boolean success
+local function loadCharacter(source, citizenid, userId, license, license2)
+    local playerData = fetchSavedPlayer(citizenid)
+    if not playerData or (playerData.license ~= license2 and playerData.license ~= license) then
+        dropForExploit(source, ('%s has been dropped for character joining exploit'):format(GetPlayerName(source)))
+        return false
+    end
+
+    playerData.userId = userId
+    return CheckPlayerData(source, playerData) ~= nil
+end
 
 ---@param source Source
 ---@param citizenid? string
@@ -146,22 +357,16 @@ local function login(source, citizenid, newData)
         return false
     end
     if citizenid then
-        local playerData = storage.fetchPlayerEntity(citizenid)
-        if playerData and (playerData.license == license2 or playerData.license == license) then
-            playerData.userId = userId
-            return CheckPlayerData(source, playerData) ~= nil
-        else
-            dropForExploit(source, ('%s has been dropped for character joining exploit'):format(GetPlayerName(source)))
-        end
-    else
-        newData.userId = userId
-
-        local player = CheckPlayerData(source, newData)
-        Save(player.PlayerData.source)
-        return true
+        -- changes made while the character loads wait, so they reach the online player
+        return withCharacterLock(citizenid, loadCharacter, source, citizenid, userId, license, license2)
     end
 
-    return false
+    newData.userId = userId
+
+    if not CheckPlayerData(source, newData) then return false end
+
+    Save(source)
+    return true
 end
 
 ---@param source Source
@@ -169,15 +374,21 @@ end
 ---@param newData? PlayerEntity
 ---@return boolean success
 function Login(source, citizenid, newData)
-    if not source or source == '' then
+    source = tonumber(source) --[[@as Source]]
+    if not source then
         lib.print.error('No source given at login stage')
         return false
     end
 
-    if QBX.Players[source] or loginsInProgress[source] then
+    while logoutsInProgress[source] do Wait(10) end
+    if not DoesPlayerExist(source --[[@as string]]) then return false end
+
+    if QBX.Players[source] then
         dropForExploit(source, ('%s [%s] Dropped for attempting to login twice'):format(GetPlayerName(tostring(source)), tostring(source)))
         return false
     end
+
+    if loginsInProgress[source] then return false end
 
     loginsInProgress[source] = true
     local ok, result = pcall(login, source, citizenid, newData)
@@ -193,9 +404,9 @@ exports('Login', Login)
 ---@return Player? player if found in storage
 function GetOfflinePlayer(citizenid)
     if not citizenid then return end
-    local playerData = storage.fetchPlayerEntity(citizenid)
+    local playerData = fetchSavedPlayer(citizenid)
     if not playerData then return end
-    return CheckPlayerData(nil, playerData)
+    return CheckPlayerData(nil, playerData, true)
 end
 
 exports('GetOfflinePlayer', GetOfflinePlayer)
@@ -232,8 +443,13 @@ function SetJob(identifier, jobName, grade)
         return false
     end
 
-    if setJobReplaces and player.PlayerData.job.name ~= 'unemployed' then
-        local success, errorResult = RemovePlayerFromJob(player.PlayerData.citizenid, player.PlayerData.job.name)
+    local currentJob = getMainGroupName(player.PlayerData.job)
+    if setJobReplaces and currentJob ~= 'unemployed' then
+        if jobName ~= 'unemployed' and isLimitReached(player.PlayerData.jobs, maxJobsPerPlayer, jobName, currentJob) then
+            return limitReached('max_jobs', 'jobs')
+        end
+
+        local success, errorResult = RemovePlayerFromJob(player.PlayerData.citizenid, currentJob, true)
 
         if not success then
             return false, errorResult
@@ -241,17 +457,17 @@ function SetJob(identifier, jobName, grade)
     end
 
     if jobName ~= 'unemployed' then
-        local success, errorResult = AddPlayerToJob(player.PlayerData.citizenid, jobName, grade)
+        local success, errorResult = lockIfOffline(AddPlayerToJob)(player.PlayerData.citizenid, jobName, grade)
 
         if not success then
             return false, errorResult
         end
     end
 
-    return SetPlayerPrimaryJob(player.PlayerData.citizenid, jobName)
+    return lockIfOffline(SetPlayerPrimaryJob)(player.PlayerData.citizenid, jobName)
 end
 
-exports('SetJob', SetJob)
+exports('SetJob', lockIfOffline(SetJob))
 
 ---@param identifier Source | string
 ---@param onDuty boolean
@@ -260,17 +476,22 @@ function SetJobDuty(identifier, onDuty)
 
     if not player then return end
 
-    player.PlayerData.job.onduty = not not onDuty
+    local job = player.PlayerData.job
+    job.onduty = not not onDuty
+    if job.unregistered?.name == job.name then job.unregistered.onduty = job.onduty end
 
-    if player.Offline then return end
+    if player.Offline then
+        SaveOffline(player.PlayerData)
+        return
+    end
 
-    TriggerEvent('QBCore:Server:SetDuty', player.PlayerData.source, player.PlayerData.job.onduty)
-    TriggerClientEvent('QBCore:Client:SetDuty', player.PlayerData.source, player.PlayerData.job.onduty)
+    TriggerEvent('QBCore:Server:SetDuty', player.PlayerData.source, job.onduty)
+    TriggerClientEvent('QBCore:Client:SetDuty', player.PlayerData.source, job.onduty)
 
     UpdatePlayerData(identifier)
 end
 
-exports('SetJobDuty', SetJobDuty)
+exports('SetJobDuty', lockIfOffline(SetJobDuty))
 
 ---@param jobName string
 ---@param job Job
@@ -332,7 +553,7 @@ function SetPlayerPrimaryJob(citizenid, jobName)
     return true
 end
 
-exports('SetPlayerPrimaryJob', SetPlayerPrimaryJob)
+exports('SetPlayerPrimaryJob', lockIfOffline(SetPlayerPrimaryJob))
 
 ---Adds a player to the job or overwrites their grade for a job already held
 ---@param citizenid string
@@ -373,37 +594,42 @@ function AddPlayerToJob(citizenid, jobName, grade)
         return true
     end
 
-    if qbx.table.size(player.PlayerData.jobs) >= maxJobsPerPlayer and not player.PlayerData.jobs[jobName] then
-        return false, {
-            code = 'max_jobs',
-            message = 'player already has maximum amount of jobs allowed'
-        }
+    if isLimitReached(player.PlayerData.jobs, maxJobsPerPlayer, jobName) then
+        return limitReached('max_jobs', 'jobs')
     end
 
     storage.addPlayerToJob(citizenid, jobName, grade)
 
+    -- the player can have left, changed the character or come back by now
+    player = lockIfOffline(getLoadedOrOfflinePlayer)(citizenid)
+    if not player then
+        return playerNotFound(citizenid)
+    end
+
+    player.PlayerData.jobs[jobName] = grade
+
     if not player.Offline then
-        player.PlayerData.jobs[jobName] = grade
         SetPlayerData(player.PlayerData.source, 'jobs', player.PlayerData.jobs)
         TriggerEvent('qbx_core:server:onGroupUpdate', player.PlayerData.source, jobName, grade)
         TriggerClientEvent('qbx_core:client:onGroupUpdate', player.PlayerData.source, jobName, grade)
     end
 
-    if player.PlayerData.job.name == jobName then
-        SetPlayerPrimaryJob(citizenid, jobName)
+    if getMainGroupName(player.PlayerData.job) == jobName then
+        lockIfOffline(SetPlayerPrimaryJob)(citizenid, jobName)
     end
 
     return true
 end
 
-exports('AddPlayerToJob', AddPlayerToJob)
+exports('AddPlayerToJob', lockIfOffline(AddPlayerToJob))
 
 ---If the job removed from is primary, sets the primary job to unemployed.
 ---@param citizenid string
 ---@param jobName string
+---@param isReplaced? boolean true if the player gets another primary job right after this
 ---@return boolean success
 ---@return ErrorResult? errorResult
-function RemovePlayerFromJob(citizenid, jobName)
+function RemovePlayerFromJob(citizenid, jobName, isReplaced)
     if jobName == 'unemployed' then
         return false, {
             code = 'unemployed',
@@ -416,14 +642,22 @@ function RemovePlayerFromJob(citizenid, jobName)
         return playerNotFound(citizenid)
     end
 
-    if not player.PlayerData.jobs[jobName] then
+    local unregisteredJobs = getUnregisteredMemberships(player, GroupType.JOB)
+    if not player.PlayerData.jobs[jobName] and not unregisteredJobs[jobName] and getMainGroupName(player.PlayerData.job) ~= jobName then
         return true
     end
 
     storage.removePlayerFromJob(citizenid, jobName)
-    player.PlayerData.jobs[jobName] = nil
 
-    if player.PlayerData.job.name == jobName then
+    if not player.Offline and GetPlayerByCitizenId(citizenid) ~= player then
+        return lockIfOffline(RemovePlayerFromJob)(citizenid, jobName, isReplaced)
+    end
+
+    player.PlayerData.jobs[jobName] = nil
+    unregisteredJobs[jobName] = nil
+
+    local isPrimary = getMainGroupName(player.PlayerData.job) == jobName
+    if isPrimary then
         local job = GetJob('unemployed')
         assert(job ~= nil, 'cannot find unemployed job. Does it exist in shared/jobs.lua?')
         player.PlayerData.job = toPlayerJob('unemployed', job, 0)
@@ -434,12 +668,16 @@ function RemovePlayerFromJob(citizenid, jobName)
         SetPlayerData(player.PlayerData.source, 'jobs', player.PlayerData.jobs)
         TriggerEvent('qbx_core:server:onGroupUpdate', player.PlayerData.source, jobName)
         TriggerClientEvent('qbx_core:client:onGroupUpdate', player.PlayerData.source, jobName)
+        if isPrimary and not isReplaced then
+            TriggerEvent('QBCore:Server:OnJobUpdate', player.PlayerData.source, player.PlayerData.job)
+            TriggerClientEvent('QBCore:Client:OnJobUpdate', player.PlayerData.source, player.PlayerData.job)
+        end
     end
 
     return true
 end
 
-exports('RemovePlayerFromJob', RemovePlayerFromJob)
+exports('RemovePlayerFromJob', lockIfOffline(RemovePlayerFromJob))
 
 ---Removes the player from their current primary gang and adds the player to the new gang
 ---@param identifier Source | string
@@ -473,8 +711,13 @@ function SetGang(identifier, gangName, grade)
         return false
     end
 
-    if setGangReplaces and player.PlayerData.gang.name ~= 'none' then
-        local success, errorResult = RemovePlayerFromGang(player.PlayerData.citizenid, player.PlayerData.gang.name)
+    local currentGang = getMainGroupName(player.PlayerData.gang)
+    if setGangReplaces and currentGang ~= 'none' then
+        if gangName ~= 'none' and isLimitReached(player.PlayerData.gangs, maxGangsPerPlayer, gangName, currentGang) then
+            return limitReached('max_gangs', 'gangs')
+        end
+
+        local success, errorResult = RemovePlayerFromGang(player.PlayerData.citizenid, currentGang, true)
 
         if not success then
             return false, errorResult
@@ -482,17 +725,17 @@ function SetGang(identifier, gangName, grade)
     end
 
     if gangName ~= 'none' then
-        local success, errorResult = AddPlayerToGang(player.PlayerData.citizenid, gangName, grade)
+        local success, errorResult = lockIfOffline(AddPlayerToGang)(player.PlayerData.citizenid, gangName, grade)
 
         if not success then
             return false, errorResult
         end
     end
 
-    return SetPlayerPrimaryGang(player.PlayerData.citizenid, gangName)
+    return lockIfOffline(SetPlayerPrimaryGang)(player.PlayerData.citizenid, gangName)
 end
 
-exports('SetGang', SetGang)
+exports('SetGang', lockIfOffline(SetGang))
 
 ---Sets a player's gang to be primary only if they already have it.
 ---@param citizenid string
@@ -543,7 +786,7 @@ function SetPlayerPrimaryGang(citizenid, gangName)
     return true
 end
 
-exports('SetPlayerPrimaryGang', SetPlayerPrimaryGang)
+exports('SetPlayerPrimaryGang', lockIfOffline(SetPlayerPrimaryGang))
 
 ---Adds a player to the gang or overwrites their grade if already in the gang
 ---@param citizenid string
@@ -583,37 +826,42 @@ function AddPlayerToGang(citizenid, gangName, grade)
         return true
     end
 
-    if qbx.table.size(player.PlayerData.gangs) >= maxGangsPerPlayer and not player.PlayerData.gangs[gangName] then
-        return false, {
-            code = 'max_gangs',
-            message = 'player already has maximum amount of gangs allowed'
-        }
+    if isLimitReached(player.PlayerData.gangs, maxGangsPerPlayer, gangName) then
+        return limitReached('max_gangs', 'gangs')
     end
 
     storage.addPlayerToGang(citizenid, gangName, grade)
 
+    -- the player can have left, changed the character or come back by now
+    player = lockIfOffline(getLoadedOrOfflinePlayer)(citizenid)
+    if not player then
+        return playerNotFound(citizenid)
+    end
+
+    player.PlayerData.gangs[gangName] = grade
+
     if not player.Offline then
-        player.PlayerData.gangs[gangName] = grade
         SetPlayerData(player.PlayerData.source, 'gangs', player.PlayerData.gangs)
         TriggerEvent('qbx_core:server:onGroupUpdate', player.PlayerData.source, gangName, grade)
         TriggerClientEvent('qbx_core:client:onGroupUpdate', player.PlayerData.source, gangName, grade)
     end
 
-    if player.PlayerData.gang.name == gangName then
-        SetPlayerPrimaryGang(citizenid, gangName)
+    if getMainGroupName(player.PlayerData.gang) == gangName then
+        lockIfOffline(SetPlayerPrimaryGang)(citizenid, gangName)
     end
 
     return true
 end
 
-exports('AddPlayerToGang', AddPlayerToGang)
+exports('AddPlayerToGang', lockIfOffline(AddPlayerToGang))
 
 ---Remove a player from a gang, setting them to the default no gang.
 ---@param citizenid string
 ---@param gangName string
+---@param isReplaced? boolean true if the player gets another primary gang right after this
 ---@return boolean success
 ---@return ErrorResult? errorResult
-function RemovePlayerFromGang(citizenid, gangName)
+function RemovePlayerFromGang(citizenid, gangName, isReplaced)
     if gangName == 'none' then
         return false, {
             code = 'none',
@@ -626,14 +874,22 @@ function RemovePlayerFromGang(citizenid, gangName)
         return playerNotFound(citizenid)
     end
 
-    if not player.PlayerData.gangs[gangName] then
+    local unregisteredGangs = getUnregisteredMemberships(player, GroupType.GANG)
+    if not player.PlayerData.gangs[gangName] and not unregisteredGangs[gangName] and getMainGroupName(player.PlayerData.gang) ~= gangName then
         return true
     end
 
     storage.removePlayerFromGang(citizenid, gangName)
-    player.PlayerData.gangs[gangName] = nil
 
-    if player.PlayerData.gang.name == gangName then
+    if not player.Offline and GetPlayerByCitizenId(citizenid) ~= player then
+        return lockIfOffline(RemovePlayerFromGang)(citizenid, gangName, isReplaced)
+    end
+
+    player.PlayerData.gangs[gangName] = nil
+    unregisteredGangs[gangName] = nil
+
+    local isPrimary = getMainGroupName(player.PlayerData.gang) == gangName
+    if isPrimary then
         local gang = GetGang('none')
         assert(gang ~= nil, 'cannot find none gang. Does it exist in shared/gangs.lua?')
         player.PlayerData.gang = {
@@ -653,17 +909,47 @@ function RemovePlayerFromGang(citizenid, gangName)
         SetPlayerData(player.PlayerData.source, 'gangs', player.PlayerData.gangs)
         TriggerEvent('qbx_core:server:onGroupUpdate', player.PlayerData.source, gangName)
         TriggerClientEvent('qbx_core:client:onGroupUpdate', player.PlayerData.source, gangName)
+        if isPrimary and not isReplaced then
+            TriggerEvent('QBCore:Server:OnGangUpdate', player.PlayerData.source, player.PlayerData.gang)
+            TriggerClientEvent('QBCore:Client:OnGangUpdate', player.PlayerData.source, player.PlayerData.gang)
+        end
     end
 
     return true
 end
 
-exports('RemovePlayerFromGang', RemovePlayerFromGang)
+exports('RemovePlayerFromGang', lockIfOffline(RemovePlayerFromGang))
+
+---@param storedGroup? PlayerJob | PlayerGang
+---@param group? Job | Gang
+---@return integer? grade nil if the group has neither the stored grade nor grade 0
+local function getUsableGrade(storedGroup, group)
+    if not storedGroup or not group then return end
+
+    local grade = getStoredGrade(storedGroup)
+    return group.grades[grade] and grade or group.grades[0] and 0 or nil
+end
+
+---The stored group or its grade may only be registered later, so it is kept until the player gets another one.
+---@param storedGroup? PlayerJob | PlayerGang
+---@param groupName string
+---@param grade integer
+---@return PlayerJob | PlayerGang | nil
+local function getUnregisteredGroup(storedGroup, groupName, grade)
+    if not storedGroup?.name then return end
+
+    local storedGrade = getStoredGrade(storedGroup)
+    if storedGroup.name == groupName and storedGrade == grade then return end
+
+    storedGroup.grade = { name = type(storedGroup.grade) == 'table' and storedGroup.grade.name or nil, level = storedGrade }
+    return storedGroup
+end
 
 ---@param source? integer if player is online
 ---@param playerData? PlayerEntity|PlayerData
----@return Player player
-function CheckPlayerData(source, playerData)
+---@param isStored? boolean true if the data comes from the database
+---@return Player? player nil if the player left meanwhile
+function CheckPlayerData(source, playerData, isStored)
     playerData = playerData or {}
     ---@diagnostic disable-next-line: param-type-mismatch
     local playerState = Player(source)?.state
@@ -698,9 +984,9 @@ function CheckPlayerData(source, playerData)
     playerData.metadata = playerData.metadata or {}
     playerData.metadata.optin = playerData.metadata.optin and true or false
     playerData.metadata.health = playerData.metadata.health or 200
-    playerData.metadata.hunger = playerData.metadata.hunger or 100
-    playerData.metadata.thirst = playerData.metadata.thirst or 100
-    playerData.metadata.stress = playerData.metadata.stress or 0
+    playerData.metadata.hunger = tonumber(playerData.metadata.hunger) or 100
+    playerData.metadata.thirst = tonumber(playerData.metadata.thirst) or 100
+    playerData.metadata.stress = tonumber(playerData.metadata.stress) or 0
     if playerState then
         playerState:set('hunger', playerData.metadata.hunger, true)
         playerState:set('thirst', playerData.metadata.thirst, true)
@@ -750,15 +1036,16 @@ function CheckPlayerData(source, playerData)
         SerialNumber = GenerateUniqueIdentifier('SerialNumber'),
         InstalledApps = {},
     }
-    local jobs, gangs = storage.fetchPlayerGroups(playerData.citizenid)
+    local jobs, gangs, unregistered = storage.fetchPlayerGroups(playerData.citizenid)
+    unregisteredMemberships[playerData] = unregistered
 
-    local jobName = GetJob(playerData.job?.name) and playerData.job.name or 'unemployed'
+    local jobName = playerData.job?.name
+    local jobGrade = getUsableGrade(playerData.job, GetJob(jobName))
+    if not jobGrade then
+        jobName, jobGrade = 'unemployed', 0
+    end
     local job = GetJob(jobName)
     assert(job ~= nil, 'Unemployed job not found. Does it exist in shared/jobs.lua?')
-    local jobGrade = jobName == playerData.job?.name and playerData.job.grade?.level or 0
-    if not job.grades[jobGrade] then
-        jobGrade = 0
-    end
 
     playerData.job = {
         name = jobName,
@@ -771,20 +1058,21 @@ function CheckPlayerData(source, playerData)
         grade = {
             name = job.grades[jobGrade].name,
             level = jobGrade,
-        }
+        },
+        unregistered = getUnregisteredGroup(playerData.job, jobName, jobGrade),
     }
     if QBX.Shared.ForceJobDefaultDutyAtLogin and (job.defaultDuty ~= nil) then
         playerData.job.onduty = job.defaultDuty
     end
 
     playerData.jobs = jobs or {}
-    local gangName = GetGang(playerData.gang?.name) and playerData.gang.name or 'none'
+    local gangName = playerData.gang?.name
+    local gangGrade = getUsableGrade(playerData.gang, GetGang(gangName))
+    if not gangGrade then
+        gangName, gangGrade = 'none', 0
+    end
     local gang = GetGang(gangName)
     assert(gang ~= nil, 'none gang not found. Does it exist in shared/gangs.lua?')
-    local gangGrade = gangName == playerData.gang?.name and playerData.gang.grade?.level or 0
-    if not gang.grades[gangGrade] then
-        gangGrade = 0
-    end
 
     playerData.gang = {
         name = gangName,
@@ -794,12 +1082,16 @@ function CheckPlayerData(source, playerData)
         grade = {
             name = gang.grades[gangGrade].name,
             level = gangGrade
-        }
+        },
+        unregistered = getUnregisteredGroup(playerData.gang, gangName, gangGrade),
     }
     playerData.gangs = gangs or {}
     playerData.position = playerData.position or defaultSpawn
     playerData.items = {}
-    return CreatePlayer(playerData --[[@as PlayerData]], Offline)
+
+    if source and not DoesPlayerExist(source --[[@as string]]) then return end
+
+    return CreatePlayer(playerData --[[@as PlayerData]], Offline, isStored)
 end
 
 ---On player logout
@@ -807,23 +1099,33 @@ end
 function Logout(source)
     local player = GetPlayer(source)
     if not player then return end
-    local playerState = Player(source)?.state
-    player.PlayerData.metadata.hunger = playerState?.hunger or player.PlayerData.metadata.hunger
-    player.PlayerData.metadata.thirst = playerState?.thirst or player.PlayerData.metadata.thirst
-    player.PlayerData.metadata.stress = playerState?.stress or player.PlayerData.metadata.stress
+    source = player.PlayerData.source
+
+    if logoutsInProgress[source] then
+        while logoutsInProgress[source] do Wait(10) end
+        waitForPendingSaves(player.PlayerData.citizenid)
+        return
+    end
 
     player.PlayerData.lastLoggedOut = os.time()
-    Save(player.PlayerData.source)
+    Save(source)
 
+    logoutsInProgress[source] = true
     TriggerClientEvent('QBCore:Client:OnPlayerUnload', source)
     TriggerEvent('QBCore:Server:OnPlayerUnload', source)
 
     Wait(200)
-    QBX.UnregisterPlayer(source)
-    QBX.Players[source] = nil
-    GlobalState.PlayerCount -= 1
-    TriggerClientEvent('qbx_core:client:playerLoggedOut', source)
-    TriggerEvent('qbx_core:server:playerLoggedOut', source)
+    logoutsInProgress[source] = nil
+
+    if QBX.Players[source] == player then
+        saveInBackground(player.PlayerData, player.PlayerData.position, CreateThread)
+        QBX.UnregisterPlayer(source)
+        TriggerClientEvent('qbx_core:client:playerLoggedOut', source)
+        TriggerEvent('qbx_core:server:playerLoggedOut', source)
+    end
+
+    -- Resources write to the stored character right after the logout
+    waitForPendingSaves(player.PlayerData.citizenid)
 end
 
 exports('Logout', Logout)
@@ -833,12 +1135,27 @@ exports('Logout', Logout)
 ---Will cause major issues!
 ---@param playerData PlayerData
 ---@param Offline boolean
+---@param isStored? boolean true if the data comes from the database
 ---@return Player player
-function CreatePlayer(playerData, Offline)
+function CreatePlayer(playerData, Offline, isStored)
     local self = {}
     self.Functions = {}
     self.PlayerData = playerData
     self.Offline = Offline
+
+    ---Calls `fn` for this player. A resource can keep an offline player for long, so its latest data is loaded first.
+    ---@param fn function
+    ---@return ...
+    local function call(fn, ...)
+        if not self.Offline then return fn(self.PlayerData.source, ...) end
+
+        local citizenid = self.PlayerData.citizenid
+        return withCharacterLock(citizenid, function(...)
+            local latest = getLoadedOrOfflinePlayer(citizenid)
+            if latest then self.PlayerData, isStored = latest.PlayerData, true end
+            return fn(citizenid, ...)
+        end, ...)
+    end
 
     ---@deprecated use UpdatePlayerData instead
     function self.Functions.UpdatePlayerData()
@@ -857,7 +1174,7 @@ function CreatePlayer(playerData, Offline)
     ---@return boolean success if job was set
     ---@return ErrorResult? errorResult
     function self.Functions.SetJob(jobName, grade)
-        return SetJob(self.PlayerData.source, jobName, grade)
+        return call(SetJob, jobName, grade)
     end
 
     ---@deprecated use SetGang instead
@@ -867,34 +1184,34 @@ function CreatePlayer(playerData, Offline)
     ---@return boolean success if gang was set
     ---@return ErrorResult? errorResult
     function self.Functions.SetGang(gangName, grade)
-        return SetGang(self.PlayerData.source, gangName, grade)
+        return call(SetGang, gangName, grade)
     end
 
     ---@deprecated use SetJobDuty instead
     ---@param onDuty boolean
     function self.Functions.SetJobDuty(onDuty)
-        SetJobDuty(self.PlayerData.source, onDuty)
+        call(SetJobDuty, onDuty)
     end
 
     ---@deprecated use SetPlayerData instead
     ---@param key string
     ---@param val any
     function self.Functions.SetPlayerData(key, val)
-        SetPlayerData(self.PlayerData.source, key, val)
+        call(SetPlayerData, key, val)
     end
 
     ---@deprecated use SetMetadata instead
     ---@param meta string
     ---@param val any
     function self.Functions.SetMetaData(meta, val)
-        SetMetadata(self.PlayerData.source, meta, val)
+        call(SetMetadata, meta, val)
     end
 
     ---@deprecated use GetMetadata instead
     ---@param meta string
     ---@return any
     function self.Functions.GetMetaData(meta)
-        return GetMetadata(self.PlayerData.source, meta)
+        return call(GetMetadata, meta)
     end
 
     ---@deprecated use SetMetadata instead
@@ -903,11 +1220,16 @@ function CreatePlayer(playerData, Offline)
         amount = tonumber(amount)
         if not amount then return end
 
-        local existingAmount = self.PlayerData.metadata.jobrep[self.PlayerData.job.name] or 0
-        self.PlayerData.metadata.jobrep[self.PlayerData.job.name] = existingAmount + amount
+        call(function(identifier)
+            local jobrep = self.PlayerData.metadata.jobrep
+            jobrep[self.PlayerData.job.name] = (jobrep[self.PlayerData.job.name] or 0) + amount
 
-        ---@diagnostic disable-next-line: param-type-mismatch
-        UpdatePlayerData(self.Offline and self.PlayerData.citizenid or self.PlayerData.source)
+            if self.Offline then
+                SetMetadata(identifier, 'jobrep', jobrep)
+            else
+                UpdatePlayerData(identifier)
+            end
+        end)
     end
 
     ---@param moneytype MoneyType
@@ -915,7 +1237,7 @@ function CreatePlayer(playerData, Offline)
     ---@param reason? string
     ---@return boolean success if money was added
     function self.Functions.AddMoney(moneytype, amount, reason)
-        return AddMoney(self.PlayerData.source, moneytype, amount, reason)
+        return call(AddMoney, moneytype, amount, reason)
     end
 
     ---@param moneytype MoneyType
@@ -923,7 +1245,7 @@ function CreatePlayer(playerData, Offline)
     ---@param reason? string
     ---@return boolean success if money was removed
     function self.Functions.RemoveMoney(moneytype, amount, reason)
-        return RemoveMoney(self.PlayerData.source, moneytype, amount, reason)
+        return call(RemoveMoney, moneytype, amount, reason)
     end
 
     ---@param moneytype MoneyType
@@ -931,13 +1253,13 @@ function CreatePlayer(playerData, Offline)
     ---@param reason? string
     ---@return boolean success if money was set
     function self.Functions.SetMoney(moneytype, amount, reason)
-        return SetMoney(self.PlayerData.source, moneytype, amount, reason)
+        return call(SetMoney, moneytype, amount, reason)
     end
 
     ---@param moneytype MoneyType
     ---@return boolean | number amount or false if moneytype does not exist
     function self.Functions.GetMoney(moneytype)
-        return GetMoney(self.PlayerData.source, moneytype)
+        return call(GetMoney, moneytype)
     end
 
     local function qbItemCompat(item)
@@ -1014,18 +1336,16 @@ function CreatePlayer(playerData, Offline)
     ---@deprecated use SetCharInfo instead
     ---@param cardNumber number
     function self.Functions.SetCreditCard(cardNumber)
-        self.PlayerData.charinfo.card = cardNumber
-
-        ---@diagnostic disable-next-line: param-type-mismatch
-        UpdatePlayerData(self.Offline and self.PlayerData.citizenid or self.PlayerData.source)
+        call(SetCharInfo, 'card', cardNumber)
     end
 
     ---@deprecated use Save or SaveOffline instead
     function self.Functions.Save()
-        if self.Offline then
-            SaveOffline(self.PlayerData)
-        else
+        if not self.Offline then
             Save(self.PlayerData.source)
+        elseif not isStored then
+            -- Changes of a stored character are saved at once, and its data here can be older than the database
+            saveOfflineInBackground(self.PlayerData)
         end
     end
 
@@ -1078,15 +1398,13 @@ function CreatePlayer(playerData, Offline)
     end
 
     ---@param rep string
-    ---@param value number
-    local function setRep(rep, value)
-        local reps = self.PlayerData.metadata.rep or {}
-        reps[rep] = value
-        if self.Offline then
-            self.PlayerData.metadata.rep = reps
-        else
-            SetMetadata(self.PlayerData.source, 'rep', reps)
-        end
+    ---@param getValue fun(value: number): number
+    local function changeRep(rep, getValue)
+        call(function(identifier)
+            local reps = self.PlayerData.metadata.rep or {}
+            reps[rep] = getValue(self.Functions.GetRep(rep))
+            SetMetadata(identifier, 'rep', reps)
+        end)
     end
 
     ---@deprecated use SetMetadata instead
@@ -1095,7 +1413,7 @@ function CreatePlayer(playerData, Offline)
     function self.Functions.AddRep(rep, amount)
         amount = tonumber(amount)
         if not rep or not amount then return end
-        setRep(rep, self.Functions.GetRep(rep) + amount)
+        changeRep(rep, function(value) return value + amount end)
     end
 
     ---@deprecated use SetMetadata instead
@@ -1104,7 +1422,7 @@ function CreatePlayer(playerData, Offline)
     function self.Functions.RemoveRep(rep, amount)
         amount = tonumber(amount)
         if not rep or not amount then return end
-        setRep(rep, math.max(self.Functions.GetRep(rep) - amount, 0))
+        changeRep(rep, function(value) return math.max(value - amount, 0) end)
     end
 
     ---@deprecated use GetMetadata instead
@@ -1132,11 +1450,10 @@ function CreatePlayer(playerData, Offline)
     end
 
     if not self.Offline then
-        QBX.Players[self.PlayerData.source] = self
         QBX.RegisterPlayer(self)
         local ped = GetPlayerPed(self.PlayerData.source)
         SetPedArmour(ped, self.PlayerData.metadata.armor)
-        GlobalState.PlayerCount += 1
+        -- At this point we are safe to emit new instance to third party resource for load handling
         UpdatePlayerData(self.PlayerData.source)
         Player(self.PlayerData.source).state:set('loadInventory', true, true)
         -- Health init and QBCore:Server:PlayerLoaded happen in QBCore:Server:OnPlayerLoaded (server/events.lua).
@@ -1147,10 +1464,45 @@ end
 
 exports('CreatePlayer', CreatePlayer)
 
+---@param player Player
+---@param groupType GroupType
+---@param groupName string
+---@param group? Job | Gang
+local function addReturningMembership(player, groupType, groupName, group)
+    local unregistered = getUnregisteredMemberships(player, groupType)
+    local grade = unregistered[groupName]
+    if not grade or not group or not group.grades[grade] then return end
+
+    unregistered[groupName] = nil
+    local key = groupType == GroupType.JOB and 'jobs' or 'gangs'
+    local memberships = player.PlayerData[key]
+    if type(memberships) ~= 'table' then memberships = {} end
+    if memberships[groupName] then return end
+
+    memberships[groupName] = grade
+
+    local source = player.PlayerData.source
+    SetPlayerData(source, key, memberships)
+    TriggerEvent('qbx_core:server:onGroupUpdate', source, groupName, grade)
+    TriggerClientEvent('qbx_core:client:onGroupUpdate', source, groupName, grade)
+end
+
 AddEventHandler('qbx_core:server:onJobUpdate', function(jobName, job)
     for src, player in pairs(QBX.Players) do
+        addReturningMembership(player, GroupType.JOB, jobName, job)
+
         local playerData = player.PlayerData
-        if playerData.job.name == jobName then
+        local storedJob = playerData.job.unregistered or playerData.job
+        local isStored, hasJob = storedJob.name == jobName, playerData.job.name == jobName
+        local jobGrade, lowestGrade = isStored and job?.grades[storedJob.grade.level], job?.grades[0]
+
+        if hasJob or isStored and (jobGrade or lowestGrade) then
+            local onduty = playerData.job.onduty
+            if not hasJob then
+                onduty = storedJob.onduty or false
+                if QBX.Shared.ForceJobDefaultDutyAtLogin and job.defaultDuty ~= nil then onduty = job.defaultDuty end
+            end
+
             if not job then
                 playerData.job = {
                     name = 'unemployed',
@@ -1162,28 +1514,33 @@ AddEventHandler('qbx_core:server:onJobUpdate', function(jobName, job)
                     grade = {
                         name = 'Freelancer',
                         level = 0,
-                    }
+                    },
+                    unregistered = storedJob,
                 }
+            elseif jobGrade then
+                storedJob.onduty = onduty
+                storedJob.label = job.label
+                storedJob.type = job.type or 'none'
+                storedJob.grade.name = jobGrade.name
+                storedJob.payment = jobGrade.payment or 0
+                storedJob.isboss = jobGrade.isboss or false
+                storedJob.bankAuth = jobGrade.bankAuth or false
+                playerData.job = storedJob
             else
-                playerData.job.label = job.label
-                playerData.job.type = job.type or 'none'
-
-                local jobGrade = job.grades[playerData.job.grade.level]
-
-                if jobGrade then
-                    playerData.job.grade.name = jobGrade.name
-                    playerData.job.payment = jobGrade.payment or 30
-                    playerData.job.isboss = jobGrade.isboss or false
-                    playerData.job.bankAuth = jobGrade.bankAuth or false
-                else
-                    playerData.job.grade = {
-                        name = 'No Grades',
+                playerData.job = {
+                    name = jobName,
+                    label = job.label,
+                    type = job.type or 'none',
+                    isboss = lowestGrade?.isboss or false,
+                    bankAuth = lowestGrade?.bankAuth or false,
+                    onduty = onduty,
+                    payment = lowestGrade and (lowestGrade.payment or 0) or 30,
+                    grade = {
+                        name = lowestGrade?.name or 'No Grades',
                         level = 0,
-                    }
-                    playerData.job.payment = 30
-                    playerData.job.isboss = false
-                    playerData.job.bankAuth = false
-                end
+                    },
+                    unregistered = storedJob,
+                }
             end
 
             UpdatePlayerData(src)
@@ -1195,8 +1552,14 @@ end)
 
 AddEventHandler('qbx_core:server:onGangUpdate', function(gangName, gang)
     for src, player in pairs(QBX.Players) do
+        addReturningMembership(player, GroupType.GANG, gangName, gang)
+
         local playerData = player.PlayerData
-        if playerData.gang.name == gangName then
+        local storedGang = playerData.gang.unregistered or playerData.gang
+        local isStored = storedGang.name == gangName
+        local gangGrade, lowestGrade = isStored and gang?.grades[storedGang.grade.level], gang?.grades[0]
+
+        if playerData.gang.name == gangName or isStored and (gangGrade or lowestGrade) then
             if not gang then
                 playerData.gang = {
                     name = 'none',
@@ -1206,25 +1569,27 @@ AddEventHandler('qbx_core:server:onGangUpdate', function(gangName, gang)
                     grade = {
                         name = 'none',
                         level = 0
-                    }
+                    },
+                    unregistered = storedGang,
                 }
+            elseif gangGrade then
+                storedGang.label = gang.label
+                storedGang.grade.name = gangGrade.name
+                storedGang.isboss = gangGrade.isboss or false
+                storedGang.bankAuth = gangGrade.bankAuth or false
+                playerData.gang = storedGang
             else
-                playerData.gang.label = gang.label
-
-                local gangGrade = gang.grades[playerData.gang.grade.level]
-
-                if gangGrade then
-                    playerData.gang.grade.name = gangGrade.name
-                    playerData.gang.isboss = gangGrade.isboss or false
-                    playerData.gang.bankAuth = gangGrade.bankAuth or false
-                else
-                    playerData.gang.grade = {
-                        name = 'No Grades',
+                playerData.gang = {
+                    name = gangName,
+                    label = gang.label,
+                    isboss = lowestGrade?.isboss or false,
+                    bankAuth = lowestGrade?.bankAuth or false,
+                    grade = {
+                        name = lowestGrade?.name or 'No Grades',
                         level = 0,
-                    }
-                    playerData.gang.isboss = false
-                    playerData.gang.bankAuth = false
-                end
+                    },
+                    unregistered = storedGang,
+                }
             end
 
             UpdatePlayerData(src)
@@ -1245,28 +1610,19 @@ function Save(source)
 
     local ped = GetPlayerPed(source)
     local playerState = Player(source)?.state
-    local pcoords = playerData.position
-    if playerState.isLoggedIn and not playerState.inApartment and not playerState.inProperty then
-        local coords = GetEntityCoords(ped)
-        pcoords = vec4(coords.x, coords.y, coords.z, GetEntityHeading(ped))
-    end
 
     if playerState.isLoggedIn then
-        -- Before spawning, this ped is only a preview and does not have the
-        -- character's saved health. Keep stored vitals if selection is aborted.
+        -- Before spawning, the ped is only a preview, so the stored position and health stay
+        if not playerState.inApartment and not playerState.inProperty then
+            local coords = GetEntityCoords(ped)
+            playerData.position = vec4(coords.x, coords.y, coords.z, GetEntityHeading(ped))
+        end
+
         playerData.metadata.health = GetEntityHealth(ped)
         playerData.metadata.armor = GetPedArmour(ped)
-        playerData.metadata.hunger = playerState.hunger or 0
-        playerData.metadata.thirst = playerState.thirst or 0
-        playerData.metadata.stress = playerState.stress or 0
     end
 
-    CreateThread(function()
-        storage.upsertPlayerEntity({
-            playerEntity = playerData,
-            position = pcoords,
-        })
-    end)
+    saveInBackground(playerData, playerData.position, CreateThread)
     assert(GetResourceState('qb-inventory') ~= 'started', 'qb-inventory is not compatible with qbx_core. use ox_inventory instead')
     lib.print.verbose(('%s PLAYER SAVED!'):format(playerData.name))
 end
@@ -1274,23 +1630,28 @@ end
 exports('Save', Save)
 
 ---@param playerData PlayerEntity
+---@return boolean success
 function SaveOffline(playerData)
     if not playerData then
         lib.print.error('SaveOffline - PLAYERDATA IS EMPTY!')
-        return
+        return false
     end
 
-    CreateThread(function()
-        storage.upsertPlayerEntity({
-            playerEntity = playerData,
-            position = playerData.position.xyz
-        })
-    end)
+    local success, err = pcall(storage.upsertPlayerEntity, {
+        playerEntity = playerData,
+        position = playerData.position
+    })
     assert(GetResourceState('qb-inventory') ~= 'started', 'qb-inventory is not compatible with qbx_core. use ox_inventory instead')
+    if not success then
+        lib.print.error(('could not save offline player %s: %s'):format(playerData.citizenid, err))
+        return false
+    end
+
     lib.print.verbose(('%s OFFLINE PLAYER SAVED!'):format(playerData.name))
+    return true
 end
 
-exports('SaveOffline', SaveOffline)
+exports('SaveOffline', saveOfflineInBackground)
 
 ---@param identifier Source | string
 ---@param key string
@@ -1303,11 +1664,16 @@ function SetPlayerData(identifier, key, value)
     if not player then return end
 
     player.PlayerData[key] = value
+    dropReplacedGroups(player.PlayerData)
 
-    UpdatePlayerData(identifier)
+    if player.Offline then
+        SaveOffline(player.PlayerData)
+    else
+        UpdatePlayerData(identifier)
+    end
 end
 
-exports('SetPlayerData', SetPlayerData)
+exports('SetPlayerData', lockIfOffline(SetPlayerData))
 
 ---@param identifier Source | string
 function UpdatePlayerData(identifier)
@@ -1388,7 +1754,9 @@ function SetMetadata(identifier, metadata, value, skipSave)
         end
 
         if (metadata == 'isdead' or metadata == 'inlaststand') then
-            playerState:set('canUseWeapons', not value, true)
+            -- some medical scripts never reset inlaststand, so it does not count while isdead changes
+            local isStillDead = metadata == 'inlaststand' and player.PlayerData.metadata.isdead
+            playerState:set('canUseWeapons', not (value or isStillDead), true)
         end
     end
 
@@ -1397,7 +1765,7 @@ function SetMetadata(identifier, metadata, value, skipSave)
     end
 end
 
-exports('SetMetadata', SetMetadata)
+exports('SetMetadata', lockIfOffline(SetMetadata))
 
 ---@param identifier Source | string
 ---@param metadata string
@@ -1442,10 +1810,14 @@ function SetCharInfo(identifier, charInfo, value)
 
     player.PlayerData.charinfo[charInfo] = value
 
-    UpdatePlayerData(identifier)
+    if player.Offline then
+        SaveOffline(player.PlayerData)
+    else
+        UpdatePlayerData(identifier)
+    end
 end
 
-exports('SetCharInfo', SetCharInfo)
+exports('SetCharInfo', lockIfOffline(SetCharInfo))
 
 ---@param source Source
 ---@param playerMoney table
@@ -1484,34 +1856,65 @@ local function validateMoneyAmount(value)
     return value
 end
 
----Money of an offline character, changed with one atomic UPDATE on players.money instead of
----rewriting the whole row from a copy read earlier: two operations in a row (daily paycheck
----transfer then a loan installment, two incoming transfers...) can no longer overwrite each other.
----@param citizenid string
----@param moneyType string key of PlayerData.money (checked by the caller)
----@param delta number
----@param noMinus boolean refuse when the balance would go below 0
----@return boolean
-local function changeOfflineMoney(citizenid, moneyType, delta, noMinus)
-    local path = '$.' .. moneyType
-    local query = 'UPDATE players SET money = JSON_SET(money, ?, JSON_VALUE(money, ?) + ?) WHERE citizenid = ?'
-    local params = { path, path, delta, citizenid }
-    if noMinus then
-        query = query .. ' AND JSON_VALUE(money, ?) + ? >= 0'
-        params[#params + 1] = path
-        params[#params + 1] = delta
-    end
-    return (MySQL.update.await(query, params) or 0) > 0
+---Resource that called a money export, per thread. GetInvokingResource() can't be used after a
+---yield: once an offline character has been read from the database, it names oxmysql.
+---@type table<thread, string>
+local moneyCallers = setmetatable({}, { __mode = 'k' })
+
+---@return string
+local function moneyCaller()
+    local thread = coroutine.running()
+    return thread and moneyCallers[thread] or GetInvokingResource() or cache.resource
 end
 
+---Exports a money function: offline characters are locked, and the caller is noted before anything yields.
+---@param fn function
+---@return function
+local function exportMoney(fn)
+    local locked = lockIfOffline(fn)
+    return function(...)
+        local thread = coroutine.running()
+        if not thread then return locked(...) end
+
+        local previous = moneyCallers[thread]
+        moneyCallers[thread] = GetInvokingResource() or previous
+        local result = table.pack(pcall(locked, ...))
+        moneyCallers[thread] = previous
+
+        if not result[1] then error(result[2], 0) end
+        return table.unpack(result, 2, result.n)
+    end
+end
+
+---Online changes are logged with the player's name; offline ones only have the citizen ID.
 local function logOfflineMoney(event, color, citizenid, amount, moneyType, reason)
     logger.log({
-        source = GetInvokingResource() or cache.resource,
+        source = moneyCaller(),
         webhook = config.logging.webhook['playermoney'],
         event = event,
         color = color,
         message = ('**offline (citizenid: %s)** $%s (%s) %s, reason: %s'):format(citizenid, amount, moneyType, event == 'AddMoney' and 'added' or 'removed', reason),
     })
+end
+
+---@param event 'addMoney' | 'removeMoney' | 'setMoney'
+---@param player Player
+---@param moneyType MoneyType
+---@param amount number
+---@param reason? string
+---@return boolean allowed false too if the player left while a hook waited
+local function runMoneyHooks(event, player, moneyType, amount, reason)
+    local source = player.PlayerData.source
+    local allowed = triggerEventHooks(event, {
+        source = source,
+        citizenid = player.PlayerData.citizenid, -- also set for offline characters (source is nil)
+        moneyType = moneyType,
+        amount = amount,
+        reason = reason,
+        -- lets a hook allow some resources only (Renewed-Banking: frozen accounts)
+        resource = moneyCaller(),
+    })
+    return allowed and (player.Offline or QBX.Players[source] == player)
 end
 
 ---@param identifier Source | string
@@ -1531,26 +1934,18 @@ function AddMoney(identifier, moneyType, amount, reason)
 
     amount = validAmount
 
-    if not triggerEventHooks('addMoney', {
-        source = player.PlayerData.source,
-        moneyType = moneyType,
-        amount = amount
-    }) then return false end
-
-    if player.Offline then
-        if not changeOfflineMoney(player.PlayerData.citizenid, moneyType, amount, false) then return false end
-        player.PlayerData.money[moneyType] += amount
-        logOfflineMoney('AddMoney', 'lightgreen', player.PlayerData.citizenid, amount, moneyType, reason)
-        return true
-    end
+    if not runMoneyHooks('addMoney', player, moneyType, amount, reason) then return false end
 
     player.PlayerData.money[moneyType] += amount
 
-    do
+    if player.Offline then
+        if not SaveOffline(player.PlayerData) then return false end
+        logOfflineMoney('AddMoney', 'lightgreen', player.PlayerData.citizenid, amount, moneyType, reason)
+    else
         UpdatePlayerData(identifier)
 
         local tags = amount > 100000 and config.logging.role or nil
-        local resource = GetInvokingResource() or cache.resource
+        local resource = moneyCaller()
 
         logger.log({
             source = resource,
@@ -1568,7 +1963,7 @@ function AddMoney(identifier, moneyType, amount, reason)
     return true
 end
 
-exports('AddMoney', AddMoney)
+exports('AddMoney', exportMoney(AddMoney))
 
 ---@param identifier Source | string
 ---@param moneyType MoneyType
@@ -1587,37 +1982,26 @@ function RemoveMoney(identifier, moneyType, amount, reason)
 
     amount = validAmount
 
-    if not triggerEventHooks('removeMoney', {
-        source = player.PlayerData.source,
-        citizenid = player.PlayerData.citizenid, -- also set for offline characters (source is nil)
-        moneyType = moneyType,
-        amount = amount,
-        reason = reason,
-        resource = GetInvokingResource() or cache.resource,
-    }) then return false end
+    if not runMoneyHooks('removeMoney', player, moneyType, amount, reason) then return false end
 
-    local noMinus = false
     for _, mType in pairs(config.money.dontAllowMinus) do
-        if mType == moneyType then noMinus = true end
-    end
-    if noMinus and (player.PlayerData.money[moneyType] - amount) < 0 then
-        return false
-    end
-
-    if player.Offline then
-        if not changeOfflineMoney(player.PlayerData.citizenid, moneyType, -amount, noMinus) then return false end
-        player.PlayerData.money[moneyType] -= amount
-        logOfflineMoney('RemoveMoney', 'red', player.PlayerData.citizenid, amount, moneyType, reason)
-        return true
+        if mType == moneyType then
+            if (player.PlayerData.money[moneyType] - amount) < 0 then
+                return false
+            end
+        end
     end
 
     player.PlayerData.money[moneyType] -= amount
 
-    do
+    if player.Offline then
+        if not SaveOffline(player.PlayerData) then return false end
+        logOfflineMoney('RemoveMoney', 'red', player.PlayerData.citizenid, amount, moneyType, reason)
+    else
         UpdatePlayerData(identifier)
 
         local tags = amount > 100000 and config.logging.role or nil
-        local resource = GetInvokingResource() or cache.resource
+        local resource = moneyCaller()
 
         logger.log({
             source = resource,
@@ -1635,7 +2019,7 @@ function RemoveMoney(identifier, moneyType, amount, reason)
     return true
 end
 
-exports('RemoveMoney', RemoveMoney)
+exports('RemoveMoney', exportMoney(RemoveMoney))
 
 ---@param identifier Source | string
 ---@param moneyType MoneyType
@@ -1655,16 +2039,12 @@ function SetMoney(identifier, moneyType, amount, reason)
 
     amount = validAmount
 
-    if not triggerEventHooks('setMoney', {
-        source = player.PlayerData.source,
-        moneyType = moneyType,
-        amount = amount
-    }) then return false end
+    if not runMoneyHooks('setMoney', player, moneyType, amount, reason) then return false end
 
     player.PlayerData.money[moneyType] = amount
 
     if player.Offline then
-        SaveOffline(player.PlayerData)
+        if not SaveOffline(player.PlayerData) then return false end
     else
         UpdatePlayerData(identifier)
 
@@ -1672,7 +2052,7 @@ function SetMoney(identifier, moneyType, amount, reason)
         local dirChange = difference < 0 and 'removed' or 'added'
         local absDifference = math.abs(difference)
         local tags = absDifference > 50000 and config.logging.role or {}
-        local resource = GetInvokingResource() or cache.resource
+        local resource = moneyCaller()
 
         logger.log({
             source = resource,
@@ -1689,7 +2069,7 @@ function SetMoney(identifier, moneyType, amount, reason)
     return true
 end
 
-exports('SetMoney', SetMoney)
+exports('SetMoney', exportMoney(SetMoney))
 
 ---@param identifier Source | string
 ---@param moneyType MoneyType
@@ -1710,11 +2090,17 @@ exports('GetMoney', GetMoney)
 ---@param citizenid string
 ---@return boolean success
 function DeleteCharacter(source, citizenid)
+    if type(citizenid) ~= 'string' then return false end
+
+    while logoutsInProgress[source] do Wait(10) end
+
     local license, license2 = GetPlayerIdentifierByType(source --[[@as string]], 'license'), GetPlayerIdentifierByType(source --[[@as string]], 'license2')
     local result, success = storage.fetchPlayerEntity(citizenid)?.license, false
 
+    if not result then return false end
+
     if license == result or license2 == result then
-        success = storage.deletePlayer(citizenid)
+        success = withCharacterLock(citizenid, deleteSavedPlayer, citizenid)
         if success then
             logger.log({
                 source = 'qbx_core',
@@ -1745,13 +2131,15 @@ lib.callback.register('qbx_core:server:deleteCharacter', DeleteCharacter)
 function ForceDeleteCharacter(citizenid)
     local playerEntity = storage.fetchPlayerEntity(citizenid)
     if playerEntity and playerEntity.license then
-        local player = GetPlayerByCitizenId(citizenid)
-        if player then
-            DropPlayer(player.PlayerData.source --[[@as string]], 'An admin deleted the character which you are currently using')
-        end
-
         CreateThread(function()
-            local success = storage.deletePlayer(citizenid)
+            local success = withCharacterLock(citizenid, function()
+                local player = GetPlayerByCitizenId(citizenid)
+                if player then
+                    DropPlayer(player.PlayerData.source --[[@as string]], 'An admin deleted the character which you are currently using')
+                end
+
+                return deleteSavedPlayer(citizenid)
+            end)
             if success then
                 logger.log({
                     source = 'qbx_core',

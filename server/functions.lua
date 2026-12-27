@@ -13,6 +13,10 @@ local storage = require 'server.storage.main'
 
 local registry = QBX.PlayerRegistry
 
+local function updatePlayerCount()
+    GlobalState.PlayerCount = qbx.table.size(QBX.Players)
+end
+
 ---Indexes a loaded player in the reverse lookup maps. The full FiveM identifier
 ---list is captured once here so the getters never have to call the native again.
 ---@param player Player
@@ -20,6 +24,9 @@ function QBX.RegisterPlayer(player)
     local data = player.PlayerData
     local src = data.source
     if not src then return end
+
+    QBX.Players[src] = player
+    updatePlayerCount()
 
     if data.citizenid then registry.byCitizenId[data.citizenid] = src end
     if data.userId then registry.byUserId[data.userId] = src end
@@ -29,7 +36,7 @@ function QBX.RegisterPlayer(player)
     end
 end
 
----Removes a player from the reverse lookup maps on unload. Only clears entries
+---Removes a player and the reverse lookup entries on unload. Only clears entries
 ---that still point at this source so a reconnect on a new source isn't wiped.
 ---@param source Source
 function QBX.UnregisterPlayer(source)
@@ -49,6 +56,9 @@ function QBX.UnregisterPlayer(source)
             registry.byIdentifier[identifier] = nil
         end
     end
+
+    QBX.Players[source] = nil
+    updatePlayerCount()
 end
 
 ---@param identifier Identifier
@@ -226,13 +236,9 @@ exports('SetEntityBucket', SetEntityBucket)
 
 ---@param bucketMap table
 ---@param bucket integer
----@return table|boolean
+---@return table
 local function getBucketPool(bucketMap, bucket)
     local curr_bucket_pool = {}
-    if not (bucketMap or next(bucketMap)) then
-        return false
-    end
-
     for k, v in pairs(bucketMap) do
         if v == bucket then
             curr_bucket_pool[#curr_bucket_pool + 1] = k
@@ -244,7 +250,7 @@ end
 
 -- Will return an array of all the player ids inside the current bucket
 ---@param bucket integer
----@return Source[]|boolean
+---@return Source[]
 function GetPlayersInBucket(bucket)
     return getBucketPool(QBX.Player_Buckets, bucket)
 end
@@ -253,7 +259,7 @@ exports('GetPlayersInBucket', GetPlayersInBucket)
 
 -- Will return an array of all the entities inside the current bucket (not for player entities, use GetPlayersInBucket for that)
 ---@param bucket integer
----@return boolean | integer[]
+---@return integer[]
 function GetEntitiesInBucket(bucket)
     return getBucketPool(QBX.Entity_Buckets, bucket)
 end
