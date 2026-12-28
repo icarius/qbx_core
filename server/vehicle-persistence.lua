@@ -371,7 +371,11 @@ AddEventHandler('onResourceStart', function(resourceName)
     for i = 1, #vehicles do
         local vehicle = vehicles[i]
         if vehicle.coords and vehicle.props and vehicle.props.plate and not isVehicleSpawned(vehicle.id) then
-            cachedVehicles[vehicle.id] = vehicle.coords
+            -- qbx_vehicles gives the json-decoded table {x, y, z, w}; the client sends these coords back
+            -- to qbx_core:server:spawnVehicle, which only accepts a vector4: with a plain table no
+            -- vehicle left outside ever came back after a restart
+            local c = vehicle.coords
+            cachedVehicles[vehicle.id] = vec4(c.x, c.y, c.z, c.w or 0.0)
         end
     end
 end)
