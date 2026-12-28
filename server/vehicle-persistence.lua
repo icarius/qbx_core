@@ -315,8 +315,32 @@ local function processSpawnRequest(request)
     TriggerClientEvent('qbx_core:client:removeVehZone', -1, request.id)
     cachedVehicles[request.id] = nil
     Entity(veh).state:set('vehicleid', request.id, false)
-    config.setVehicleLock(veh, config.persistence.lockState)
+    -- the doors as they were left (saved by the doorslockstate handler below), else the configured default
+    local locked = request.props.doorsLocked
+    local lockState = config.persistence.lockState
+    if locked ~= nil then lockState = locked and 'lock' or 'unlock' end
+    config.setVehicleLock(veh, lockState)
 end
+
+-- Keep the lock state of persisted vehicles (qbx_vehiclekeys' doorslockstate: 2 locked, 1 unlocked)
+-- in their stored props, so a vehicle left unlocked does not come back locked after a restart.
+AddStateBagChangeHandler('doorslockstate', '', function(bagName, _, value)
+    if value ~= 1 and value ~= 2 then return end
+    local vehicle = GetEntityFromStateBagName(bagName)
+    if vehicle == 0 or not getServerValues(vehicle).persisted then return end
+
+    local values = getServerValues(vehicle)
+    CreateThread(function() -- the database calls wait, state bag handlers cannot
+        local vehicleId = getVehicleId(values)
+        if not vehicleId then return end
+
+        local props = exports.qbx_vehicles:GetPlayerVehicle(vehicleId)?.props
+        if not props or props.doorsLocked == (value == 2) then return end
+
+        props.doorsLocked = value == 2
+        storeVehicle(vehicle, vehicleId, { props = props })
+    end)
+end)
 
 ---@param coords vector4
 ---@param id number
