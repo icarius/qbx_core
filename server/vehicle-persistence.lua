@@ -122,6 +122,25 @@ local function isValidDamageTable(value)
     return true
 end
 
+local maxDents <const> = 256 -- modules/deformation.lua keeps at most this many
+
+---Dents are { x, y, z, depth }: an offset within the vehicle and a depth in metres.
+---@param value unknown
+---@return boolean
+local function isValidDeformation(value)
+    if value == 'deleted' then return true end
+    if type(value) ~= 'table' or #value > maxDents then return false end
+    for k, dent in pairs(value) do
+        if math.type(k) ~= 'integer' or type(dent) ~= 'table' or #dent ~= 4 then return false end
+        for i = 1, 4 do
+            local n = dent[i]
+            if type(n) ~= 'number' or n ~= n or math.abs(n) > 25 then return false end
+        end
+        if dent[4] < 0 or dent[4] > 5 then return false end
+    end
+    return true
+end
+
 ---Reports that wait for the second check. Newer values for the same vehicle are added to them.
 ---@type table<number, { netId: number, diff: table }>
 local waitingReports = {}
@@ -159,8 +178,12 @@ RegisterNetEvent('qbx_core:server:vehiclePropsChanged', function(netId, diff)
         if diff[key] ~= nil and not isValidDamageTable(diff[key]) then diff[key] = nil end
     end
 
-    if diff.bodyHealth then
-        props.bodyHealth = GetVehicleBodyHealth(vehicle)
+    if diff.deformation ~= nil and not isValidDeformation(diff.deformation) then diff.deformation = nil end
+
+    -- the server's GetVehicleBodyHealth stays at 1000 after a crash: a dented vehicle was stored as
+    -- undamaged. The driver's client owns the vehicle and sets its health anyway, so its value is used.
+    if diff.bodyHealth and diff.bodyHealth ~= 'deleted' and isValidLevel(diff.bodyHealth) then
+        props.bodyHealth = diff.bodyHealth
     end
 
     if diff.engineHealth then
@@ -192,7 +215,18 @@ RegisterNetEvent('qbx_core:server:vehiclePropsChanged', function(netId, diff)
     end
 
     if diff.tyres then
-        props.tyres = diff.tyres ~= 'deleted' and diff.tyres or nil
+        -- tyre 0 is the front left one: stored with number keys, { [0] = 2 } could come back from the
+        -- json as a list starting at 1 and burst or break off the wrong wheel. String keys keep it.
+        local tyres
+        if diff.tyres ~= 'deleted' then
+            tyres = {}
+            for tyre, state in pairs(diff.tyres) do tyres[tostring(tyre)] = state end
+        end
+        props.tyres = tyres and next(tyres) and tyres or nil
+    end
+
+    if diff.deformation then
+        props.deformation = diff.deformation ~= 'deleted' and diff.deformation or nil
     end
 
     storeVehicle(vehicle, vehicleId, { props = props })
@@ -290,7 +324,7 @@ local function saveVehicle(vehicle)
     local props = exports.qbx_vehicles:GetPlayerVehicle(vehicleId)?.props
     if not props or not DoesEntityExist(vehicle) then return end
 
-    props.bodyHealth = GetVehicleBodyHealth(vehicle)
+    -- bodyHealth is left as the driver last reported it (see vehiclePropsChanged)
     props.engineHealth = GetVehicleEngineHealth(vehicle)
     props.tankHealth = GetVehiclePetrolTankHealth(vehicle)
     props.dirtLevel = GetVehicleDirtLevel(vehicle)

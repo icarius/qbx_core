@@ -213,6 +213,15 @@ RegisterNetEvent('QBCore:Client:OnSharedUpdateMultiple', function(tableName, val
     TriggerEvent('QBCore:Client:UpdateObject')
 end)
 
+local deformation = require 'modules.deformation'
+local tyres = require 'modules.tyres'
+
+---Dents of the vehicle as { x, y, z, depth } offsets, for scripts that store a vehicle's props.
+exports('GetVehicleDeformation', deformation.get)
+
+---Tyres of the vehicle { [tyre index] = 1 burst | 2 on the rim | 3 wheel torn off }, nil when all are fine.
+exports('GetVehicleTyres', tyres.get)
+
 -- Set vehicle props
 ---@param netId number
 ---@param props table<any, any>
@@ -222,7 +231,14 @@ RegisterNetEvent('qbx_core:client:setVehicleProperties', function(netId, props)
     local vehicle = NetworkGetEntityFromNetworkId(netId)
     while true do
         if NetworkGetEntityOwner(vehicle) == cache.playerId then
-            if lib.setVehicleProperties(vehicle, props) then
+            -- torn off wheels by their wheel index: ox_lib would use the tyre index (modules/tyres.lua)
+            local tyreStates = props.tyres
+            props.tyres = tyreStates and tyres.breakOff(vehicle, tyreStates)
+            local applied = lib.setVehicleProperties(vehicle, props)
+            props.tyres = tyreStates
+            if applied then
+                -- dented panels, which ox_lib leaves out (modules/deformation.lua)
+                if props.deformation then deformation.apply(vehicle, props.deformation, props.windows) end
                 return
             end
         end

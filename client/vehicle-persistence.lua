@@ -4,6 +4,9 @@ local full = GetConvar('qbx:vehiclePersistenceType', 'full') == 'full'
 
 if not enable then return end
 
+local deformation = require 'modules.deformation'
+local tyres = require 'modules.tyres'
+
 local cachedProps
 local netId
 local vehicle
@@ -21,6 +24,7 @@ local watchedKeys = {
     'windows',
     'doors',
     'tyres',
+    'deformation',
 }
 
 ---Calculates the difference in values of two tables for the watched keys.
@@ -51,19 +55,50 @@ local function calculateDiff(tbl1, tbl2)
     return diff, hasChanged
 end
 
-local function sendPropsDiff()
-    if not Entity(vehicle).state.persisted then return end
+---Sends the position and the props that changed since `previous`.
+---@param veh number
+---@param nid number
+---@param previous? table props sent last time, nil to send them all
+---@return table? props the props now known by the server
+local function sendPropsDiff(veh, nid, previous)
+    if not Entity(veh).state.persisted then return previous end
 
-    if full then TriggerServerEvent('qbx_core:server:vehiclePositionChanged', netId) end
+    if full then TriggerServerEvent('qbx_core:server:vehiclePositionChanged', nid) end
 
-    local newProps = lib.getVehicleProperties(vehicle)
-    if not newProps then return end
+    local newProps = lib.getVehicleProperties(veh)
+    if not newProps then return previous end
+    newProps.tyres = tyres.get(veh) -- ox_lib mixes tyre and wheel numbers (modules/tyres.lua)
+    -- ox_lib leaves the dented panels out: without them a respawned vehicle came back with a smooth body
+    local dents = deformation.get(veh)
+    newProps.deformation = #dents > 0 and dents or nil
 
-    local diff, hasChanged = calculateDiff(cachedProps, newProps)
-    cachedProps = newProps
-    if not hasChanged then return end
+    local diff, hasChanged = calculateDiff(previous, newProps)
+    if hasChanged then TriggerServerEvent('qbx_core:server:vehiclePropsChanged', nid, diff) end
+    return newProps
+end
 
-    TriggerServerEvent('qbx_core:server:vehiclePropsChanged', netId, diff)
+local settleTimeout <const> = 30000
+
+---The driver can leave a vehicle that still moves: thrown out in a crash, jumping out, or
+---getting out on a slope. The position sent on leaving the seat was then where the vehicle hit,
+---not where it stopped, and it came back there after a restart. Once it has stopped, the position
+---and the damage it took meanwhile are sent again, unless someone drives it by then.
+---@param veh number
+---@param nid number
+---@param previous? table
+local function reportWhenStopped(veh, nid, previous)
+    CreateThread(function()
+        local deadline = GetGameTimer() + settleTimeout
+        repeat
+            Wait(500)
+            if not DoesEntityExist(veh) or GetPedInVehicleSeat(veh, -1) ~= 0 then return end
+        until GetEntitySpeed(veh) < 0.2 or GetGameTimer() > deadline
+
+        Wait(500) -- let the last bounce settle
+        if DoesEntityExist(veh) and GetPedInVehicleSeat(veh, -1) == 0 then
+            sendPropsDiff(veh, nid, previous)
+        end
+    end)
 end
 
 ---@param vehicles table
@@ -92,13 +127,14 @@ lib.onCache('seat', function(newSeat)
         CreateThread(function()
             Wait(1000) -- fuel scripts set the level just after getting in
             while seat == -1 and drive == drives do
-                sendPropsDiff()
+                cachedProps = sendPropsDiff(vehicle, netId, cachedProps)
                 Wait(10000)
             end
         end)
     elseif seat == -1 then
         seat = nil
-        sendPropsDiff()
+        cachedProps = sendPropsDiff(vehicle, netId, cachedProps)
+        reportWhenStopped(vehicle, netId, cachedProps)
         vehicle = nil
         netId = nil
     end
