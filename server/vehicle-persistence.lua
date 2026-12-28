@@ -75,6 +75,13 @@ local function storeVehicle(vehicle, vehicleId, options)
         Entity(vehicle).state:set('vehicleid', vehicleId, false)
     end
 
+    -- every props write carries the live lock state: a write that read the props before a lock
+    -- toggle (leaving the seat, then locking at once) would otherwise put the old state back
+    if options.props and DoesEntityExist(vehicle) then
+        local lock = Entity(vehicle).state.doorslockstate
+        if lock == 1 or lock == 2 then options.props.doorsLocked = lock == 2 end
+    end
+
     options.vehicleId = vehicleId
     exports.qbx_vehicles:SaveVehicle(vehicle, options)
 end
