@@ -314,6 +314,19 @@ return {
             },
         },
     },
+    -- City hall: treasury, taxes and budgets (Renewed-Banking, "Mairie" tablet app).
+    ['gouvernement'] = {
+        label = 'Mairie de Los Santos',
+        type = 'gov',
+        defaultDuty = true,
+        offDutyPay = false,
+        grades = {
+            [0] = { name = 'Agent administratif', payment = 60 },
+            [1] = { name = 'Comptable public', payment = 85 },
+            [2] = { name = 'Adjoint au maire', bankAuth = true, payment = 110 },
+            [3] = { name = 'Maire', isboss = true, bankAuth = true, payment = 150 },
+        },
+    },
     ['judge'] = {
         label = 'Honorary',
         defaultDuty = true,

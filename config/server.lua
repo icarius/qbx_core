@@ -137,6 +137,12 @@ return {
     ---@param player Player Player object
     ---@param payment number Payment amount
     sendPaycheck = function (player, payment)
+        -- Renewed-Banking pays from the treasury or the company account, withholds income
+        -- tax and writes the pay stub (it fires onPaycheck itself).
+        if GetResourceState('Renewed-Banking') == 'started' then
+            exports['Renewed-Banking']:PaySalary(player.PlayerData.source, payment)
+            return
+        end
         player.Functions.AddMoney('bank', payment)
         Notify(player.PlayerData.source, locale('info.received_paycheck', payment))
         TriggerEvent('qbx_core:server:onPaycheck', player.PlayerData.source, payment)
