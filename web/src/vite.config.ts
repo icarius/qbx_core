@@ -8,7 +8,8 @@ export default defineConfig({
   build: {
     // FiveM's Release channel ships CEF 103.
     target: 'chrome103',
-    outDir: 'build',
+    outDir: '../build',
     emptyOutDir: true,
+    assetsInlineLimit: 0,
   },
 })

@@ -19,6 +19,16 @@ return {
             ['bad word'] = true
         },
 
+        -- ours: the selection screen shows the character alone in front of a plain backdrop drawn in the world, always
+        -- at the same spot (over the sea, out of the map), instead of one of the random locations below. The panel
+        -- covers the right of the screen, so the camera frames the character on the left half. nil uses locations.
+        studio = {
+            coords = vec4(-3800.0, 1200.0, 400.0, 90.0),
+            backdrop = { r = 30, g = 27, b = 23 }, -- warm ink, same family as the pause menu
+            distance = 3.4, -- camera to character, metres
+            fov = 40.0,
+        },
+
         locations = { -- Spawn locations for multichar, these are chosen randomly
             {
                 pedCoords = vec4(969.25, 72.61, 116.18, 276.55),

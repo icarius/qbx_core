@@ -1,0 +1,120 @@
+/*
+ * Copy of the server's shared look ([ui]/shared-ui/theme.css in the QBX repository, used by qbx_pausemenu): qbx_core
+ * is its own repository, so it keeps a copy instead of importing a file outside it. Keep both in step.
+ * Sizes are rem on the qbx_hud scale: 14px at 1080p, 28px at 4K.
+ */
+@font-face {
+  font-family: 'Barlow';
+  font-weight: 400;
+  src: url('./fonts/barlow-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: 500;
+  src: url('./fonts/barlow-latin-500-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-weight: 600;
+  src: url('./fonts/barlow-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow Condensed';
+  font-weight: 600;
+  src: url('./fonts/barlow-condensed-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow Condensed';
+  font-weight: 700;
+  src: url('./fonts/barlow-condensed-latin-700-normal.woff2') format('woff2');
+}
+
+:root {
+  --ink-0: #0f0e0c;
+  --ink-1: #141210;
+  --ink-2: #171512;
+  --ink-3: #1f1c18;
+  --ink-4: #2a2620;
+  --line: #2e2a24;
+  --line-strong: #4a443a;
+
+  --paper: #f2eee6;
+  --paper-2: #d8d2c6;
+  --paper-3: #b9b2a5;
+  --muted: #9a9385;
+
+  --lamp: #f1e542;
+  --on-lamp: #141210;
+  --danger: #f0a08c;
+  --danger-line: #6a4236;
+
+  --display: 'Barlow Condensed', 'Arial Narrow', sans-serif;
+  --sans: 'Barlow', 'Segoe UI', Arial, sans-serif;
+
+  /* Not dark here: on the root, CEF paints an opaque page over the whole game. */
+  color-scheme: normal;
+}
+
+html {
+  font-size: clamp(8px, 1.3vh, 30px);
+}
+
+html,
+body {
+  margin: 0;
+  background: transparent;
+}
+
+body {
+  font: 500 1.15rem/1.45 var(--sans);
+  color: var(--paper);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+body > * {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.kicker {
+  font-family: var(--display);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 0.18rem solid var(--lamp);
+  outline-offset: 0.12rem;
+}
+
+kbd {
+  font: 600 0.85rem var(--sans);
+  color: var(--paper-3);
+  border: 1px solid var(--line-strong);
+  padding: 0.1rem 0.5rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

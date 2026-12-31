@@ -117,8 +117,77 @@ if config.characters.limitNationalities then
     end)
 end
 
+local studio = config.characters.studio
+local studioActive = false
+
+---Where the studio camera sits and looks. The view is slid sideways (camera and target together, so the character
+---still faces it square on) until the character stands at a quarter of the screen width, clear of the panel.
+---@return vector3 camPos, vector3 target, vector3 forward, vector3 right
+local function studioFrame()
+    local coords = studio.coords
+    local heading = math.rad(coords.w)
+    local forward = vec3(-math.sin(heading), math.cos(heading), 0.0) -- the way the character faces
+    local right = vec3(-math.cos(heading), -math.sin(heading), 0.0) -- the camera's right, as it faces the character
+    local halfWidth = math.tan(math.rad(studio.fov) / 2) * GetAspectRatio(false) * studio.distance
+    local centre = coords.xyz + right * (halfWidth * 0.5)
+    return centre + forward * studio.distance, centre, forward, right
+end
+
+---Puts the (possibly new) preview ped on its mark; SetPlayerModel makes a new ped that would otherwise fall.
+local function placeStudioPed()
+    local ped = PlayerPedId()
+    local coords = studio.coords
+    FreezeEntityPosition(ped, true)
+    SetEntityCoordsNoOffset(ped, coords.x, coords.y, coords.z, false, false, false)
+    SetEntityHeading(ped, coords.w)
+end
+
+---Draws the plain backdrop behind the character and a soft light in front of it, every frame while the camera lives.
+local function runStudio()
+    if studioActive then return end
+    studioActive = true
+
+    CreateThread(function()
+        local camPos, _, forward, right = studioFrame()
+        local up = vec3(0.0, 0.0, 1.0)
+        local back = studio.coords.xyz - forward * 2.5
+        local size = 15.0
+        local a = back - right * size - up * size
+        local b = back + right * size - up * size
+        local c = back + right * size + up * size
+        local d = back - right * size + up * size
+        local colour = studio.backdrop
+        local light = camPos + up * 0.8
+
+        while previewCam and DoesCamExist(previewCam) do
+            -- both windings: DrawPoly only paints the side it faces
+            DrawPoly(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, colour.r, colour.g, colour.b, 255)
+            DrawPoly(a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z, colour.r, colour.g, colour.b, 255)
+            DrawPoly(c.x, c.y, c.z, b.x, b.y, b.z, a.x, a.y, a.z, colour.r, colour.g, colour.b, 255)
+            DrawPoly(d.x, d.y, d.z, c.x, c.y, c.z, a.x, a.y, a.z, colour.r, colour.g, colour.b, 255)
+            DrawLightWithRange(light.x, light.y, light.z, 255, 240, 220, 6.0, 1.2)
+            HideHudAndRadarThisFrame()
+            Wait(0)
+        end
+
+        studioActive = false
+    end)
+end
+
 local function setupPreviewCam()
     DoScreenFadeIn(1000)
+
+    if studio then
+        FreezeEntityPosition(cache.ped, true)
+        local camPos, target = studioFrame()
+        previewCam = CreateCamWithParams('DEFAULT_SCRIPTED_CAMERA', camPos.x, camPos.y, camPos.z, 0.0, 0.0, 0.0, studio.fov, false, 0)
+        PointCamAtCoord(previewCam, target.x, target.y, target.z)
+        SetCamActive(previewCam, true)
+        RenderScriptCams(true, false, 1, true, true)
+        runStudio()
+        return
+    end
+
     SetTimecycleModifier('hud_def_blur')
     SetTimecycleModifierStrength(1.0)
     FreezeEntityPosition(cache.ped, false)
@@ -144,7 +213,11 @@ local function destroyPreviewCam()
     SetCamActive(previewCam, false)
     DestroyCam(previewCam, true)
     RenderScriptCams(false, false, 1, true, true)
-    FreezeEntityPosition(cache.ped, false)
+    -- ours: still on the studio mark high over the sea, the spawn that follows has not moved the ped yet; it stays
+    -- frozen until that spawn puts it down (and unfreezes it) rather than starting a 400 m fall
+    if not studio or #(GetEntityCoords(cache.ped) - studio.coords.xyz) > 50.0 then
+        FreezeEntityPosition(cache.ped, false)
+    end
     DisplayRadar(true)
     previewCam = nil
 end
@@ -153,6 +226,7 @@ local function randomPed()
     local ped = randomPeds[math.random(1, #randomPeds)]
     lib.requestModel(ped.model, config.loadingModelsTimeout)
     SetPlayerModel(cache.playerId, ped.model)
+    if studioActive then placeStudioPed() end
     pcall(function() exports['illenium-appearance']:setPedAppearance(PlayerPedId(), ped) end)
     SetModelAsNoLongerNeeded(ped.model)
 end
@@ -165,6 +239,7 @@ local function previewPed(citizenId)
     if model and clothing then
         lib.requestModel(model, config.loadingModelsTimeout)
         SetPlayerModel(cache.playerId, model)
+        if studioActive then placeStudioPed() end
         pcall(function() exports['illenium-appearance']:setPedAppearance(PlayerPedId(), json.decode(clothing)) end)
         SetModelAsNoLongerNeeded(model)
     else
@@ -399,8 +474,9 @@ function chooseCharacter()
 
     FreezeEntityPosition(cache.ped, true)
     Wait(1000)
-    SetEntityCoords(cache.ped, randomLocation.pedCoords.x, randomLocation.pedCoords.y, randomLocation.pedCoords.z, false, false, false, false)
-    SetEntityHeading(cache.ped, randomLocation.pedCoords.w)
+    local pedCoords = studio and studio.coords or randomLocation.pedCoords
+    SetEntityCoords(cache.ped, pedCoords.x, pedCoords.y, pedCoords.z, false, false, false, false)
+    SetEntityHeading(cache.ped, pedCoords.w)
 
     NetworkStartSoloTutorialSession()
 
